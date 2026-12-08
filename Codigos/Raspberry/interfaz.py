@@ -103,18 +103,6 @@ NUCLEO_BAJO = np.array([0, 0, 230])
 NUCLEO_ALTO = np.array([179, 80, 255])
 AREA_MIN_LASER = 1       # px^2, descarta ruido
 CIRCULARIDAD_MIN = 0.6   # 1.0 = círculo perfecto
-# Láser a contraluz (por ejemplo sobre una cortina iluminada desde atrás por el sol): el fondo
-# es claro y cálido, el centro del punto se satura a blanco y su halo queda rojo anaranjado
-# y poco saturado, así que no pasa los umbrales del rojo del avión. Por eso el láser también
-# se busca por contraste: píxeles cuyo "rojizo" (R - G) supera en LASER_CONTRASTE al promedio
-# de su entorno. El centro blanco saturado se suma si está junto a ese halo.
-LASER_CONTRASTE = 40     # cuánto más rojizo que su entorno (0 a 255)
-LASER_ENTORNO = 41       # px; lado de la ventana con que se promedia el entorno
-LASER_AREA_MAX = 2000    # px^2; una mancha más grande no es el punto del láser
-LASER_BRILLO_MIN = 180   # brillo mínimo de sus píxeles (0 a 255): el láser es de lo más brillante
-LASER_CALIDO = 30        # R - B mínimo al buscarlo por ser más claro: descarta reflejos blancos
-LASER_CIRC_AREA = 20     # px^2; bajo esta área la circularidad no se puede medir bien
-LASER_AREA_MIN_CONTRASTE = 4  # px^2; por contraste, motas más chicas son ruido de la imagen
 
 # Seguimiento por silueta: a contraluz el color puede perderse aunque el objetivo siga ahí,
 # visto como una mancha más oscura que su entorno. Mientras se sigue un objetivo (nunca para
@@ -352,10 +340,7 @@ def detectar(frame_bgr):
 
     rojo = mascara_roja(hsv)
     if OBJETIVO == "laser":
-        # Con un suavizado más leve: el de 7x7 apaga un punto lejano de pocos píxeles
-        contraste = mascara_laser_contraste(cv2.GaussianBlur(frame_bgr, (3, 3), 0))
-        candidatos = detectar_laser(hsv, rojo, descartes) + detectar_laser_contraste(contraste, descartes)
-        return unir_cercanos(candidatos), rojo | contraste, descartes
+        return detectar_laser(hsv, rojo, descartes), rojo, descartes
     return detectar_triangulo(rojo, descartes), rojo, descartes
 
 
@@ -409,74 +394,6 @@ def detectar_laser(hsv, rojo, descartes):
         })
 
     return candidatos
-
-
-def mascara_laser_contraste(blur_bgr):
-    """
-    Píxeles del punto del láser buscados por contraste con su entorno, sin umbrales de color
-    absolutos: sirve a contraluz, cuando todo el fondo es claro y cálido.
-      - halo: su rojizo (R - G) supera en LASER_CONTRASTE al promedio de su entorno.
-      - centro: casi blanco por saturación del sensor (brillo >= 250) y junto al halo.
-    """
-    b, g, r = cv2.split(blur_bgr)
-    k = (LASER_ENTORNO, LASER_ENTORNO)
-
-    def sobre_entorno(canal):
-        """Píxeles que superan en LASER_CONTRASTE al promedio de su entorno."""
-        return cv2.threshold(cv2.subtract(canal, cv2.blur(canal, k)), LASER_CONTRASTE - 1, 255, cv2.THRESH_BINARY)[1]
-
-    # Más rojizo que su entorno: R - G sin pasar bajo 0 (la cortina café tiene un valor parejo)
-    halo = sobre_entorno(cv2.subtract(r, g))
-    # Con el rojo del sensor ya saturado por la cortina, el láser ya no puede verse más rojo:
-    # se ve más claro que su entorno y cálido (R > B), no blanco neutro como un reflejo
-    gris = cv2.cvtColor(blur_bgr, cv2.COLOR_BGR2GRAY)
-    calido = cv2.threshold(cv2.subtract(r, b), LASER_CALIDO - 1, 255, cv2.THRESH_BINARY)[1]
-    halo = cv2.bitwise_or(halo, cv2.bitwise_and(sobre_entorno(gris), calido))
-    # El láser es de lo más brillante de la escena: se descartan los píxeles oscuros
-    brillo = cv2.max(cv2.max(b, g), r)
-    halo = cv2.bitwise_and(halo, cv2.threshold(brillo, LASER_BRILLO_MIN - 1, 255, cv2.THRESH_BINARY)[1])
-    if not cv2.countNonZero(halo):
-        return halo
-
-    # Centro casi blanco por saturación del sensor, junto al halo
-    centro = cv2.threshold(brillo, 249, 255, cv2.THRESH_BINARY)[1]
-    centro = cv2.bitwise_and(centro, cv2.dilate(halo, np.ones((5, 5), np.uint8), iterations=2))
-    return cv2.bitwise_or(halo, centro)
-
-
-def detectar_laser_contraste(mascara, descartes):
-    """
-    Candidatos a punto del láser en la máscara por contraste. Solo se cierran sus huecos
-    (sin apertura, que borraría un punto lejano de pocos píxeles); se aceptan manchas entre
-    AREA_MIN_LASER y LASER_AREA_MAX, y circulares si son lo bastante grandes para medirlo.
-    """
-    cerrada = cv2.morphologyEx(mascara, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8), iterations=2)
-    candidatos = []
-    for c in cv2.findContours(cerrada, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]:
-        area = max(cv2.contourArea(c), float(len(c)))  # un punto de 1 a 2 px tiene área 0
-        if area < max(AREA_MIN_LASER, LASER_AREA_MIN_CONTRASTE):
-            continue
-        if area > LASER_AREA_MAX:
-            descartes.append((*centro_de(c), "grande"))
-            continue
-        perimetro = cv2.arcLength(c, True)
-        circularidad = 4 * np.pi * area / perimetro ** 2 if perimetro > 0 else 1.0
-        if area >= LASER_CIRC_AREA and circularidad < CIRCULARIDAD_MIN:
-            descartes.append((*centro_de(c), f"circularidad {circularidad:.2f}"))
-            continue
-        (x, y), radio = cv2.minEnclosingCircle(c)
-        candidatos.append({"tipo": "laser", "x": float(x), "y": float(y), "area": float(area),
-                           "radio": max(float(radio), 2.0), "circularidad": float(min(circularidad, 1.0))})
-    return candidatos
-
-
-def unir_cercanos(candidatos):
-    """Si los dos caminos del láser encuentran el mismo punto, queda solo el de mayor área."""
-    elegidos = []
-    for c in sorted(candidatos, key=lambda c: -c["area"]):
-        if all(np.hypot(c["x"] - e["x"], c["y"] - e["y"]) > max(e["radio"], 4) for e in elegidos):
-            elegidos.append(c)
-    return elegidos
 
 
 def detectar_triangulo(rojo, descartes):
@@ -570,7 +487,7 @@ def figura_envolvente(c):
 
     if FIGURA_FORMA == "triangulo":
         area_tri, tri = cv2.minEnclosingTriangle(cv2.convexHull(c))
-        if area_tri <= 0:
+        if tri is None or area_tri <= 0:
             return None, "sin forma"
         poligono = tri.reshape(3, 2)
     else:
@@ -1252,7 +1169,8 @@ fieldset:disabled button,fieldset:disabled input{cursor:not-allowed}
         <button type="button" data-objetivo="laser">Círculo del láser</button>
         <button type="button" data-objetivo="figura">Figura de otro color</button>
       </div></div>
-    <p class="nota">Solo se muestran los parámetros del objetivo elegido.</p>
+    <p class="nota">Solo se muestran los parámetros del objetivo elegido. Cada objetivo guarda su propia
+      configuración (color, brillo, exposición, forma…): cambiar la de uno no afecta a los otros.</p>
 
     <form id="form-ajustes">
       <div class="grupo" data-objetivos="triangulo">
@@ -1289,16 +1207,8 @@ fieldset:disabled button,fieldset:disabled input{cursor:not-allowed}
           <label class="campo"><span>Circularidad mínima (CIRCULARIDAD_MIN)</span>
             <input type="number" id="circ-min" min="0.01" max="1" step="0.01" required>
             <small>1 = círculo perfecto</small></label>
-          <label class="campo"><span>Contraste a contraluz (LASER_CONTRASTE)</span>
-            <input type="number" id="laser-contraste" min="5" max="255" step="1" required>
-            <small>Cuánto más rojizo (R − G) que su entorno · bajarlo si no ve el punto, subirlo si aparecen falsos</small></label>
-          <label class="campo"><span>Área máxima (LASER_AREA_MAX) [px²]</span>
-            <input type="number" id="laser-area-max" min="1" step="1" required>
-            <small>Manchas más grandes no son el punto del láser</small></label>
         </div>
-        <p class="nota">El punto se busca de dos formas: por el rojo de abajo y, a contraluz, por ser más rojizo
-          que lo que lo rodea. Etiquetas sobre manchas descartadas: «circularidad» está bajo la mínima ·
-          «grande» supera el área máxima.</p>
+        <p class="nota">Etiqueta sobre una mancha roja descartada: «circularidad» está bajo la mínima.</p>
       </div>
 
       <div class="grupo" data-objetivos="triangulo laser">
@@ -1731,8 +1641,6 @@ function mostrarAjustes(a) {
   $('prop-tol').value = a.proporcion_tol;
   $('area-min-laser').value = a.area_min_laser;
   $('circ-min').value = a.circularidad_min;
-  $('laser-contraste').value = a.laser_contraste;
-  $('laser-area-max').value = a.laser_area_max;
   $('tono-max').value = a.tono_max;
   $('sat-min').value = a.sat_min;
   $('brillo-min').value = a.brillo_min;
@@ -1820,7 +1728,6 @@ $('form-ajustes').addEventListener('submit', e => {
   e.preventDefault();
   enviarAjustes({area_min: Number($('area-min').value), proporcion_tol: Number($('prop-tol').value),
                  area_min_laser: Number($('area-min-laser').value), circularidad_min: Number($('circ-min').value),
-                 laser_contraste: Number($('laser-contraste').value), laser_area_max: Number($('laser-area-max').value),
                  tono_max: Number($('tono-max').value), sat_min: Number($('sat-min').value),
                  brillo_min: Number($('brillo-min').value), relleno_min: Number($('relleno-min').value),
                  ocupacion_max: Number($('ocupacion-max').value), isosceles_tol: Number($('isosceles-tol').value),
@@ -1917,8 +1824,6 @@ AJUSTES_NUMERICOS = {
     "proporcion_tol": (0.01, 1, 3),
     "area_min_laser": (1, ANCHO * ALTO, 0),
     "circularidad_min": (0.01, 1, 3),
-    "laser_contraste": (5, 255, 0),
-    "laser_area_max": (1, ANCHO * ALTO, 0),
     "tono_max": (0, 15, 0),
     "sat_min": (0, 255, 0),
     "brillo_min": (0, 255, 0),
@@ -1945,7 +1850,6 @@ AJUSTES_LIBRES = ("omega_max", "ver_mascara")  # se pueden cambiar en cualquier 
 def ajustes_actuales():
     return {"objetivo": OBJETIVO, "area_min": AREA_MIN, "proporcion_tol": PROPORCION_TOL,
             "area_min_laser": AREA_MIN_LASER, "circularidad_min": CIRCULARIDAD_MIN,
-            "laser_contraste": LASER_CONTRASTE, "laser_area_max": LASER_AREA_MAX,
             "tono_max": TONO_MAX, "sat_min": SAT_MIN, "brillo_min": BRILLO_MIN,
             "relleno_min": RELLENO_MIN, "exposicion_ev": EXPOSICION_EV, "ver_mascara": VER_MASCARA,
             "ocupacion_max": OCUPACION_MAX, "isosceles_tol": ISOSCELES_TOL,
@@ -1958,6 +1862,18 @@ def ajustes_actuales():
 
 
 AJUSTES_DEFECTO = ajustes_actuales()
+
+# Perfiles por objetivo: cada objetivo (triangulo, laser, figura) tiene su propia copia de TODOS
+# los ajustes de detección y de la cámara (tono, saturación, brillo, exposición, forma, silueta…),
+# así calibrar uno no cambia los otros. Solo son comunes el objetivo elegido, la vista de la
+# máscara y los parámetros del control de los motores.
+AJUSTES_COMUNES = ("objetivo", "ver_mascara") + AJUSTES_CONTROL
+PERFILES = {}  # objetivo -> sus ajustes de detección (se llena al cargar y al cambiar de objetivo)
+
+
+def ajustes_deteccion(a):
+    """Los ajustes de `a` que son propios de cada objetivo."""
+    return {k: v for k, v in a.items() if k in AJUSTES_DEFECTO and k not in AJUSTES_COMUNES}
 
 
 def validar_ajustes(datos):
@@ -1989,13 +1905,26 @@ def validar_ajustes(datos):
     return a
 
 
-def aplicar_ajustes(datos, guardar):
-    global OBJETIVO, AREA_MIN, PROPORCION_TOL, AREA_MIN_LASER, CIRCULARIDAD_MIN, LASER_CONTRASTE, LASER_AREA_MAX
+def aplicar_ajustes(datos, guardar, cambiar_perfil=True):
+    """
+    Aplica los ajustes de `datos` (basta con los que cambian). Si `datos` cambia el objetivo, antes
+    se guarda el perfil del objetivo actual y se carga el del nuevo, y los demás ajustes que vengan
+    en `datos` se aplican sobre el perfil nuevo. Con cambiar_perfil=False (al cargar el archivo)
+    `datos` se aplica tal cual.
+    """
+    global OBJETIVO, AREA_MIN, PROPORCION_TOL, AREA_MIN_LASER, CIRCULARIDAD_MIN
     global OMEGA_MAX, KP_PAN, KI_PAN, KP_TILT, KI_TILT
     global TONO_MAX, SAT_MIN, BRILLO_MIN, RELLENO_MIN, EXPOSICION_EV, VER_MASCARA
     global OCUPACION_MAX, ISOSCELES_TOL, SILUETA_ACTIVA, SILUETA_CONTRASTE, SILUETA_MAX_S
     global FIGURA_FORMA, FIGURA_COLOR, FIGURA_TONO_TOL, FIGURA_SAT_MIN, FIGURA_COBERTURA_MIN, FIGURA_AREA_MIN
+    nuevo = datos.get("objetivo", OBJETIVO)
+    perfiles = dict(PERFILES)
+    if cambiar_perfil and nuevo != OBJETIVO and nuevo in OBJETIVOS:
+        perfiles[OBJETIVO] = ajustes_deteccion(ajustes_actuales())
+        # Un objetivo sin perfil guardado parte de una copia de los ajustes actuales
+        datos = {**perfiles.get(nuevo, ajustes_deteccion(ajustes_actuales())), **datos}
     a = validar_ajustes(datos)
+    perfiles[a["objetivo"]] = ajustes_deteccion(a)
     FIGURA_FORMA, FIGURA_COLOR, FIGURA_TONO_TOL = a["figura_forma"], a["figura_color"], a["figura_tono_tol"]
     FIGURA_SAT_MIN, FIGURA_COBERTURA_MIN = a["figura_sat_min"], a["figura_cobertura_min"]
     FIGURA_AREA_MIN = a["figura_area_min"]
@@ -2006,20 +1935,34 @@ def aplicar_ajustes(datos, guardar):
     SILUETA_MAX_S = a["silueta_max_s"]
     OBJETIVO, AREA_MIN, PROPORCION_TOL = a["objetivo"], a["area_min"], a["proporcion_tol"]
     AREA_MIN_LASER, CIRCULARIDAD_MIN = a["area_min_laser"], a["circularidad_min"]
-    LASER_CONTRASTE, LASER_AREA_MAX = a["laser_contraste"], a["laser_area_max"]
     OMEGA_MAX, KP_PAN, KI_PAN, KP_TILT, KI_TILT = (a[k] for k in AJUSTES_CONTROL)
     parametros_cambiados.set()  # el bucle de la cámara los envía a la ESP en el próximo frame
+    PERFILES.clear()
+    PERFILES.update(perfiles)
     if guardar:
-        ARCHIVO_AJUSTES.write_text(json.dumps(a, indent=2))
+        # Arriba, los ajustes vigentes (los del objetivo elegido); en "perfiles", los de cada objetivo
+        ARCHIVO_AJUSTES.write_text(json.dumps({**a, "perfiles": PERFILES}, indent=2))
 
 
 def cargar_ajustes():
-    """Aplica los ajustes guardados desde la página, si existen."""
+    """
+    Aplica los ajustes guardados desde la página, si existen. Acepta también el formato antiguo
+    (sin "perfiles"): sus ajustes pasan a ser el perfil del objetivo que tenía elegido.
+    """
     if not ARCHIVO_AJUSTES.exists():
         return
     try:
-        aplicar_ajustes(json.loads(ARCHIVO_AJUSTES.read_text()), guardar=False)
+        datos = json.loads(ARCHIVO_AJUSTES.read_text())
+        perfiles = datos.pop("perfiles", None) or {}
+        for objetivo, perfil in perfiles.items():
+            try:  # un perfil inválido se descarta sin perder los demás
+                if objetivo in OBJETIVOS and isinstance(perfil, dict):
+                    PERFILES[objetivo] = ajustes_deteccion(validar_ajustes({**perfil, "objetivo": objetivo}))
+            except ValueError as e:
+                print(f"Perfil de {objetivo} inválido en {ARCHIVO_AJUSTES.name} ({e}): se descarta")
+        aplicar_ajustes(datos, guardar=False, cambiar_perfil=False)
         print(f"Ajustes cargados de {ARCHIVO_AJUSTES.name}: {ajustes_actuales()}")
+        print(f"Perfiles guardados: {', '.join(sorted(PERFILES))}")
     except (OSError, ValueError, AttributeError) as e:
         print(f"No se pudo leer {ARCHIVO_AJUSTES.name} ({e}): se usan los valores del código")
 
@@ -2050,7 +1993,9 @@ def ajustes():
 
 
 def respuesta_ajustes(**extra):
-    return jsonify(**ajustes_actuales(), proporcion=round(PROPORCION, 4), defecto=AJUSTES_DEFECTO,
+    # "Valores por defecto" en la página restablece el perfil del objetivo elegido (sin cambiar de objetivo)
+    defecto = {k: v for k, v in AJUSTES_DEFECTO.items() if k != "objetivo"}
+    return jsonify(**ajustes_actuales(), proporcion=round(PROPORCION, 4), defecto=defecto,
                    figura_hsv=color_hsv(FIGURA_COLOR), gris_sat_max=GRIS_SAT_MAX, **extra)
 
 
