@@ -140,6 +140,19 @@ FIGURA_FORMA = "circulo"
 #   - "cobertura" = parecido de tamaño y proporción (pesa como la forma en el puntaje),
 #   - "similitud_color" = parecido del histograma.
 # Mientras se lo sigue con buen parecido, el modelo se actualiza de a poco (giros, luz).
+# Objeto con luz roja intermitente (~2 Hz: ~0,25 s encendida y ~0,25 s apagada). Apagado se ve
+# como la figura (p. ej. el triángulo); encendido, como una mancha roja brillante, a veces con el
+# centro saturado a blanco. Se aceptan ambos en el mismo lugar: la puerta del seguidor los une.
+LUZ_ROJA = False           # el objeto emite una luz roja intermitente
+LUZ_SAT_MIN = 90           # saturación mínima del halo rojo de la luz (0 a 255)
+LUZ_BRILLO_MIN = 150       # brillo mínimo de la luz (0 a 255): es más brillante que una pieza roja
+LUZ_AREA_MIN = 6           # px²
+LUZ_MEMORIA_S = 0.6        # s; se lo espera más que MEMORIA_S: más que una fase del parpadeo
+LUZ_EXIGIR = True          # un objetivo nuevo solo se acepta si se vio su luz encendida
+LUZ_VENTANA_S = 2.0        # s; ventana donde se mide la frecuencia del parpadeo
+LUZ_CONTINUA_MAX_S = 0.6   # s; una luz roja vista más tiempo seguido no parpadea: no es el objeto
+                           # (una pieza roja, algo rojo en la sala). A 2 Hz la luz dura ~0,25 s.
+
 APARIENCIA_MIN = 0.35      # parecido mínimo del histograma para ser candidato (0 a 1)
 APARIENCIA_PUNTAJE_MIN = 0.45  # y mínimo del promedio de parecido de tamaño y de histograma
 TAMANO_RAZON_MAX = 2.5     # el área puede cambiar hasta este factor respecto del modelo
@@ -335,6 +348,41 @@ def tono_rojo(hsv, sat_min):
                           cv2.inRange(hsv, (TONO_ROJO_MIN, sat_min, BRILLO_MIN), (179, 255, 255)))
 
 
+def detectar_luz(hsv, descartes):
+    """
+    Candidatos a la luz roja encendida: manchas rojas brillantes (halo con LUZ_SAT_MIN y
+    LUZ_BRILLO_MIN), con su centro saturado a blanco incluido (se rellenan los huecos).
+    Devuelve (candidatos, mascara).
+    """
+    rojo = cv2.bitwise_or(cv2.inRange(hsv, (0, LUZ_SAT_MIN, LUZ_BRILLO_MIN), (TONO_MAX + 5, 255, 255)),
+                          cv2.inRange(hsv, (TONO_ROJO_MIN - 5, LUZ_SAT_MIN, LUZ_BRILLO_MIN), (179, 255, 255)))
+    x, y, w, h = cv2.boundingRect(rojo)
+    if w == 0:
+        return [], rojo
+    zona = cv2.morphologyEx(rojo[y:y + h, x:x + w], cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
+    contornos = cv2.findContours(zona, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE, offset=(x, y))[0]
+    cv2.drawContours(rojo, contornos, -1, 255, -1)  # el centro blanco también es la luz
+    candidatos = []
+    for c in contornos:
+        area = cv2.contourArea(c)
+        if area < LUZ_AREA_MIN:
+            continue
+        (cx, cy), r = cv2.minEnclosingCircle(c)
+        circular = area / (np.pi * r * r) if r > 0 else 0.0
+        if circular < 0.4:  # una franja o un borde rojo no es una luz
+            descartes.append((cx, cy, f"luz {circular:.2f}"))
+            continue
+        mom = cv2.moments(c)
+        candidatos.append({
+            "tipo": "figura", "forma": "luz", "luz": True,
+            "x": mom["m10"] / mom["m00"] if mom["m00"] else cx,
+            "y": mom["m01"] / mom["m00"] if mom["m00"] else cy,
+            "area": float(area), "radio": float(r),
+            "cobertura": 1.0, "similitud_color": 1.0,  # verla encendida es la mejor evidencia
+        })
+    return candidatos, rojo
+
+
 def mascara_roja(hsv):
     """
     Píxeles que cuentan como rojo: tono cerca de 0, con saturación y brillo suficientes.
@@ -446,10 +494,16 @@ def detectar(frame_bgr):
         if FONDO_BLANCO:
             # Las candidatas son lo que no es blanco; su forma se mide en esa silueta y el color
             # solo suma al puntaje del seguidor
-            fondo, objetos = mascara_fondo(hsv)
-            return detectar_figura(objetos, descartes, hsv, fondo), objetos, descartes
-        color = mascara_color(hsv)
-        return detectar_figura(color, descartes, hsv), color, descartes
+            fondo, mascara = mascara_fondo(hsv)
+            candidatos = detectar_figura(mascara, descartes, hsv, fondo)
+        else:
+            mascara = mascara_color(hsv)
+            candidatos = detectar_figura(mascara, descartes, hsv)
+        if LUZ_ROJA:  # además, la luz encendida
+            luces, rojo = detectar_luz(hsv, descartes)
+            candidatos += luces
+            mascara = cv2.bitwise_or(mascara, rojo)
+        return candidatos, mascara, descartes
 
     rojo = mascara_roja(hsv)
     if OBJETIVO == "laser":
@@ -855,12 +909,53 @@ class SeguidorObjetivo:
         self.puertas = []      # cajas usadas en el último cuadro: (tipo, (x, y), radio), para dibujarlas
         self.origen = None     # última posición conocida o la tocada en el video: sin objetivo, se
                                # prefieren las figuras cercanas a ella
+        self.t_pend = 0.0      # último instante en que se vio al candidato pendiente
+        self.luz_pend = False  # si se vio su luz encendida mientras se lo confirmaba
+        self.apagada_pend = False  # y si se lo vio (o esperó) con la luz apagada: un parpadeo
+        self.luces = []        # luces rojas seguidas cuadro a cuadro: [x, y, desde cuándo se ven]
+        self.luz = deque()     # (t, encendida) mientras se lo sigue: para medir el parpadeo
+
+    def memoria(self):
+        return max(MEMORIA_S, LUZ_MEMORIA_S) if LUZ_ROJA and OBJETIVO == "figura" else MEMORIA_S
+
+    def filtrar_luces(self, candidatos, t):
+        """
+        Quita las luces que se ven encendidas sin parar más de LUZ_CONTINUA_MAX_S: no parpadean.
+        Cada luz se asocia con la del cuadro anterior más cercana (a menos de 20 px).
+        """
+        nuevas, quedan = [], []
+        for c in candidatos:
+            if not c.get("luz"):
+                quedan.append(c)
+                continue
+            previa = min(self.luces, key=lambda l: np.hypot(l[0] - c["x"], l[1] - c["y"]), default=None)
+            desde = previa[2] if previa and np.hypot(previa[0] - c["x"], previa[1] - c["y"]) < 20 else t
+            nuevas.append([c["x"], c["y"], desde])
+            if t - desde <= LUZ_CONTINUA_MAX_S:
+                quedan.append(c)
+        self.luces = nuevas
+        return quedan
+
+    def registrar_luz(self, t, encendida):
+        """Anota si en este cuadro se vio la luz del objetivo (para medir el parpadeo)."""
+        self.luz.append((t, encendida))
+        while self.luz and t - self.luz[0][0] > LUZ_VENTANA_S:
+            self.luz.popleft()
+
+    def parpadeo_hz(self):
+        """Frecuencia del parpadeo medida en la ventana (encendidos por segundo), o None."""
+        if len(self.luz) < 10 or self.luz[-1][0] - self.luz[0][0] < 0.5 * LUZ_VENTANA_S:
+            return None
+        estados = [e for _, e in self.luz]
+        encendidos = sum(1 for a, b in zip(estados, estados[1:]) if b and not a)
+        return encendidos / (self.luz[-1][0] - self.luz[0][0])
 
     def fijar(self, x, y, t):
         """Parte siguiendo al objeto en (x, y), elegido tocándolo en el video: sin confirmación."""
         self.pos, self.t, self.t_color = (x, y), t, t
         self.origen = (x, y)
         self.pendiente, self.cuenta = None, 0
+        self.luz.clear()
         self.area_sil, self.t_ref = None, -1e9
 
     @staticmethod
@@ -921,7 +1016,9 @@ class SeguidorObjetivo:
         se usa solo mientras se sigue un objetivo y no aparece por color.
         """
         self.puertas = []
-        if self.pos is not None and t - self.t <= MEMORIA_S:
+        if LUZ_ROJA and OBJETIVO == "figura":
+            candidatos = self.filtrar_luces(candidatos, t)
+        if self.pos is not None and t - self.t <= self.memoria():
             # La puerta crece con el tiempo sin verlo: pudo moverse más
             puerta = ancho * (PUERTA_BASE + PUERTA_POR_S * (t - self.t))
             self.puertas.append(("color", self.pos, puerta))
@@ -936,9 +1033,15 @@ class SeguidorObjetivo:
             return self._seguir_silueta(silueta, t)
 
         # No se sigue a nadie: confirmar al candidato más grande
+        if self.pos is not None:
+            self.luz.clear()
         self.pos = None
         if not candidatos:
-            self.pendiente, self.cuenta = None, 0
+            # Con la luz intermitente, un cuadro sin verlo no corta la confirmación
+            if self.pendiente is None or t - self.t_pend > (self.memoria() if LUZ_ROJA and OBJETIVO == "figura" else 0):
+                self.pendiente, self.cuenta, self.luz_pend, self.apagada_pend = None, 0, False, False
+            elif self.luz_pend:
+                self.apagada_pend = True  # no se ve nada donde estaba: la luz se apagó
             return None
         mayor = max(candidatos, key=lambda c: c["area"])
         if all("apariencia" in c for c in candidatos):
@@ -950,15 +1053,30 @@ class SeguidorObjetivo:
             cercanos = [c for c in candidatos if self._en_caja(c, self.origen, radio)]
             if cercanos:
                 mayor = self._mejor(cercanos, self.origen, radio)
+        luz_roja = LUZ_ROJA and OBJETIVO == "figura"
+        if luz_roja and self.pendiente is not None:
+            # Se sigue confirmando al pendiente si aparece cerca (encendido o apagado)
+            radio = ancho * 2 * PUERTA_BASE
+            cercanos = [c for c in candidatos if self._en_caja(c, self.pendiente, radio)]
+            if cercanos:
+                mayor = self._mejor(cercanos, self.pendiente, radio)
         cerca = self.pendiente is not None and self._distancia(mayor, self.pendiente) <= ancho * 2 * PUERTA_BASE
         self.cuenta = self.cuenta + 1 if cerca else 1
-        self.pendiente = (mayor["x"], mayor["y"])
-        if self.cuenta < FRAMES_CONFIRMAR:
+        if not cerca:
+            self.luz_pend = self.apagada_pend = False
+        if luz_roja:  # ¿se lo vio parpadear (encendido y apagado) mientras se lo confirmaba?
+            r = max(np.sqrt(mayor["area"]), 0.05 * ancho)
+            encendida = any(c.get("luz") and self._distancia(c, (mayor["x"], mayor["y"])) <= r for c in candidatos)
+            self.luz_pend |= encendida
+            self.apagada_pend |= not encendida
+        self.pendiente, self.t_pend = (mayor["x"], mayor["y"]), t
+        if self.cuenta < FRAMES_CONFIRMAR or (luz_roja and LUZ_EXIGIR and not (self.luz_pend and self.apagada_pend)):
             return None
         self.pos, self.t, self.t_color = self.pendiente, t, t
         self.area_sil, self.t_ref = None, -1e9  # objetivo nuevo: medir su silueta de nuevo
         self._medir_silueta(silueta, mayor, t)
-        self.pendiente, self.cuenta = None, 0
+        self.pendiente, self.cuenta, self.luz_pend, self.apagada_pend = None, 0, False, False
+        self.luz.clear()
         mayor["por_silueta"] = False
         return mayor
 
@@ -1136,6 +1254,8 @@ def dibujar(frame, objetivo, error, fps, mascara=None, descartes=(), puertas=())
 
         # El texto va a la derecha del objetivo, o a la izquierda si no cabe
         texto = f"({error[0]:+.0f}, {error[1]:+.0f}) px" + ("  silueta" if objetivo.get("por_silueta") else "")
+        if objetivo.get("parpadeo_hz") is not None:
+            texto += f"  luz {objetivo['parpadeo_hz']:.1f} Hz"
         tw = cv2.getTextSize(texto, FUENTE, 0.5 * g, g)[0][0] + 6 * g
         tx = x_max + 6 if x_max + 6 + tw < ancho else x_min - 6 - tw
         etiqueta(frame, texto, tx, y - 10 * g, 0.5 * g, g)
@@ -1267,6 +1387,14 @@ def bucle_camara():
         objetivo = seguidor.elegir(candidatos, t, ancho, silueta)
         if objetivo and OBJETIVO == "figura" and FIGURA_FORMA == "cualquiera":
             actualizar_modelo(objetivo)
+        if not objetivo and seguidor.pos is not None and OBJETIVO == "figura" and LUZ_ROJA:
+            seguidor.registrar_luz(t, False)  # se lo espera sin verlo: la luz está apagada
+        if objetivo and OBJETIVO == "figura" and LUZ_ROJA:
+            # Luz encendida si hay una luz cerca del objetivo (la figura y la luz pueden verse a la vez)
+            r = max(np.sqrt(objetivo["area"]), 0.05 * ancho)
+            seguidor.registrar_luz(t, any(c.get("luz") and seguidor._distancia(c, (objetivo["x"], objetivo["y"])) <= r
+                                          for c in candidatos))
+            objetivo["parpadeo_hz"] = seguidor.parpadeo_hz()
         error = calcular_error(objetivo["x"], objetivo["y"], ancho, alto, meta["fov"]) if objetivo else None
 
         # Búsqueda -> Seguimiento apenas aparece el objetivo (ya confirmado por el seguidor)
@@ -1311,6 +1439,7 @@ def bucle_camara():
             "etapa": etapa_frame,
             "detectado": objetivo is not None,
             "por_silueta": bool(objetivo and objetivo.get("por_silueta")),
+            "parpadeo_hz": round(objetivo["parpadeo_hz"], 2) if objetivo and objetivo.get("parpadeo_hz") is not None else None,
             "x": round(objetivo["x"], 1) if objetivo else None,
             "y": round(objetivo["y"], 1) if objetivo else None,
             "objetivo": OBJETIVO,
@@ -1657,6 +1786,28 @@ fieldset:disabled button,fieldset:disabled input{cursor:not-allowed}
         <p class="nota">Etiquetas sobre una mancha descartada: «cobertura» es la parte de la figura envolvente
           que cubre la mancha, bajo la mínima · en el cuadrado, «lados» es lado corto/lado largo, muy distinto de 1 ·
           «rodeado» es la parte de su entorno que es fondo blanco, bajo la mínima.</p>
+      </div>
+
+      <div class="grupo" data-objetivos="figura">
+        <h3>Luz roja intermitente</h3>
+        <label class="casilla"><input type="checkbox" id="luz-roja">
+          El objeto emite una luz roja que se prende y apaga: seguirlo tanto apagado (por su forma) como encendido (por la luz)</label>
+        <label class="casilla"><input type="checkbox" id="luz-exigir">
+          Aceptar un objetivo nuevo solo si se lo vio parpadear (encendido y apagado)</label>
+        <div class="campos">
+          <label class="campo"><span>Saturación mínima de la luz (LUZ_SAT_MIN)</span>
+            <input type="number" id="luz-sat-min" min="0" max="255" step="1" required>
+            <small>0 a 255 · del halo rojo; el centro blanco saturado se incluye igual</small></label>
+          <label class="campo"><span>Brillo mínimo de la luz (LUZ_BRILLO_MIN)</span>
+            <input type="number" id="luz-brillo-min" min="0" max="255" step="1" required>
+            <small>0 a 255 · más alto que una pieza roja sin luz</small></label>
+          <label class="campo"><span>Memoria (LUZ_MEMORIA_S) [s]</span>
+            <input type="number" id="luz-memoria-s" min="0.1" max="5" step="0.05" required>
+            <small>cuánto se lo espera sin verlo: más que una fase del parpadeo (0,25 s a 2 Hz)</small></label>
+        </div>
+        <p class="nota">Una luz roja que se ve encendida sin parar más de 0,6 s no parpadea y se ignora (algo
+          rojo en la sala, una pieza roja). La frecuencia medida del parpadeo aparece junto al objetivo en el
+          video («luz 2.0 Hz»).</p>
       </div>
 
       <div class="grupo" data-objetivos="triangulo figura">
@@ -2060,6 +2211,11 @@ function mostrarAjustes(a) {
   $('fondo-sat-max').value = a.fondo_sat_max;
   $('fondo-brillo-tol').value = a.fondo_brillo_tol;
   $('fondo-rodeado-min').value = a.fondo_rodeado_min;
+  $('luz-roja').checked = a.luz_roja;
+  $('luz-exigir').checked = a.luz_exigir;
+  $('luz-sat-min').value = a.luz_sat_min;
+  $('luz-brillo-min').value = a.luz_brillo_min;
+  $('luz-memoria-s').value = a.luz_memoria_s;
   $('figura-color').value = a.figura_color;
   $('figura-tono-tol').value = a.figura_tono_tol;
   $('figura-sat-min').value = a.figura_sat_min;
@@ -2152,6 +2308,9 @@ $('form-ajustes').addEventListener('submit', e => {
                  fondo_blanco: $('fondo-blanco').checked, fondo_sat_max: Number($('fondo-sat-max').value),
                  fondo_brillo_tol: Number($('fondo-brillo-tol').value),
                  fondo_rodeado_min: Number($('fondo-rodeado-min').value),
+                 luz_roja: $('luz-roja').checked, luz_exigir: $('luz-exigir').checked,
+                 luz_sat_min: Number($('luz-sat-min').value), luz_brillo_min: Number($('luz-brillo-min').value),
+                 luz_memoria_s: Number($('luz-memoria-s').value),
                  figura_tono_tol: Number($('figura-tono-tol').value), figura_sat_min: Number($('figura-sat-min').value),
                  figura_cobertura_min: Number($('figura-cobertura-min').value),
                  figura_area_min: Number($('figura-area-min').value)});
@@ -2254,6 +2413,9 @@ AJUSTES_NUMERICOS = {
     "fondo_sat_max": (0, 255, 0),
     "fondo_brillo_tol": (5, 255, 0),
     "fondo_rodeado_min": (0.3, 1, 3),
+    "luz_sat_min": (0, 255, 0),
+    "luz_brillo_min": (0, 255, 0),
+    "luz_memoria_s": (0.1, 5, 2),
     "figura_tono_tol": (1, 90, 0),
     "figura_sat_min": (0, 255, 0),
     "figura_cobertura_min": (0.3, 1, 3),
@@ -2277,6 +2439,8 @@ def ajustes_actuales():
             "fijar_exposicion": FIJAR_EXPOSICION, "fondo_blanco": FONDO_BLANCO,
             "fondo_sat_max": FONDO_SAT_MAX, "fondo_brillo_tol": FONDO_BRILLO_TOL,
             "fondo_rodeado_min": FONDO_RODEADO_MIN,
+            "luz_roja": LUZ_ROJA, "luz_exigir": LUZ_EXIGIR, "luz_sat_min": LUZ_SAT_MIN,
+            "luz_brillo_min": LUZ_BRILLO_MIN, "luz_memoria_s": LUZ_MEMORIA_S,
             "silueta_activa": SILUETA_ACTIVA, "silueta_contraste": SILUETA_CONTRASTE, "silueta_max_s": SILUETA_MAX_S,
             "figura_forma": FIGURA_FORMA, "figura_color": FIGURA_COLOR, "figura_tono_tol": FIGURA_TONO_TOL,
             "figura_sat_min": FIGURA_SAT_MIN, "figura_cobertura_min": FIGURA_COBERTURA_MIN,
@@ -2314,7 +2478,7 @@ def validar_ajustes(datos):
     if not (isinstance(a["figura_color"], str) and re.fullmatch(r"#[0-9a-fA-F]{6}", a["figura_color"])):
         raise ValueError('figura_color debe ser un color "#rrggbb"')
     a["figura_color"] = a["figura_color"].lower()
-    for k in ("silueta_activa", "fijar_exposicion", "fondo_blanco"):
+    for k in ("silueta_activa", "fijar_exposicion", "fondo_blanco", "luz_roja", "luz_exigir"):
         if not isinstance(a[k], bool):
             raise ValueError(f"{k} debe ser true o false")
     if not isinstance(a["ver_mascara"], bool):
@@ -2342,6 +2506,7 @@ def aplicar_ajustes(datos, guardar, cambiar_perfil=True):
     global TONO_MAX, SAT_MIN, BRILLO_MIN, RELLENO_MIN, EXPOSICION_EV, VER_MASCARA
     global OCUPACION_MAX, ISOSCELES_TOL, SILUETA_ACTIVA, SILUETA_CONTRASTE, SILUETA_MAX_S
     global FIJAR_EXPOSICION, FONDO_BLANCO, FONDO_SAT_MAX, FONDO_BRILLO_TOL, FONDO_RODEADO_MIN
+    global LUZ_ROJA, LUZ_EXIGIR, LUZ_SAT_MIN, LUZ_BRILLO_MIN, LUZ_MEMORIA_S
     global FIGURA_FORMA, FIGURA_COLOR, FIGURA_TONO_TOL, FIGURA_SAT_MIN, FIGURA_COBERTURA_MIN, FIGURA_AREA_MIN
     nuevo = datos.get("objetivo", OBJETIVO)
     perfiles = dict(PERFILES)
@@ -2361,6 +2526,8 @@ def aplicar_ajustes(datos, guardar, cambiar_perfil=True):
     FIJAR_EXPOSICION, FONDO_BLANCO = a["fijar_exposicion"], a["fondo_blanco"]
     FONDO_SAT_MAX, FONDO_BRILLO_TOL = a["fondo_sat_max"], a["fondo_brillo_tol"]
     FONDO_RODEADO_MIN = a["fondo_rodeado_min"]
+    LUZ_ROJA, LUZ_EXIGIR = a["luz_roja"], a["luz_exigir"]
+    LUZ_SAT_MIN, LUZ_BRILLO_MIN, LUZ_MEMORIA_S = a["luz_sat_min"], a["luz_brillo_min"], a["luz_memoria_s"]
     SILUETA_MAX_S = a["silueta_max_s"]
     OBJETIVO, AREA_MIN, PROPORCION_TOL = a["objetivo"], a["area_min"], a["proporcion_tol"]
     AREA_MIN_LASER, CIRCULARIDAD_MIN = a["area_min_laser"], a["circularidad_min"]
