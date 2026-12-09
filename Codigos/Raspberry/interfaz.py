@@ -825,10 +825,22 @@ def candidato_apariencia(c, hsv, descartes):
     """
     Candidato de forma "cualquiera": la mancha se compara con el modelo de apariencia. Sin
     modelo (no se ha tocado el objeto) vale cualquier mancha y se compara solo su color.
+    Sin hsv (la silueta oscura, sin color) solo se compara el tamaño y la proporción.
     """
     mom = cv2.moments(c)
     if not mom["m00"]:
         return None
+    if hsv is None:
+        lado1, lado2 = cv2.minAreaRect(c)[1]
+        ap = {"area": float(cv2.contourArea(c)),
+              "razon": min(lado1, lado2) / max(lado1, lado2) if max(lado1, lado2) > 0 else 1.0}
+        tam = parecido_tamano(ap, MODELO) if MODELO is not None else 1.0
+        if tam <= 0:
+            return None
+        return {"tipo": "figura", "forma": "cualquiera",
+                "x": mom["m10"] / mom["m00"], "y": mom["m01"] / mom["m00"],
+                "area": ap["area"], "cobertura": tam, "similitud_color": 1.0,
+                "poligono": cv2.boxPoints(cv2.minAreaRect(c))}
     ap = apariencia(hsv, c)
     if MODELO is None:
         tam, col = 1.0, similitud_color(hsv, c)
