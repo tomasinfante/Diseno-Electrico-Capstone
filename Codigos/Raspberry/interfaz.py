@@ -159,6 +159,18 @@ TAMANO_RAZON_MAX = 2.5     # el área puede cambiar hasta este factor respecto d
 APARIENCIA_ADAPTA = 0.05   # cuánto se acerca el modelo a lo visto en cada cuadro seguido
 APARIENCIA_BINS = (12, 4, 4)  # divisiones del histograma en tono, saturación y brillo
 ARCHIVO_MODELO = Path(__file__).with_name("modelo_apariencia.json")
+# Plantilla: la imagen del objeto seleccionado (en color: separa caras o cosas de forma parecida). Con forma "cualquiera" el objeto se busca
+# comparando esa imagen con el video (correlación normalizada), cerca de su última posición o, si
+# no se lo sigue, en toda la imagen a media resolución. Sirve aunque el objeto esté pegado a otra
+# cosa (una cara al cuerpo), donde separarlo del fondo blanco no basta.
+ARCHIVO_PLANTILLA = Path(__file__).with_name("plantilla.png")
+PLANTILLA = None           # {"img": gris float32, "escala": tamaño actual / tamaño al seleccionar}
+PLANTILLA_MIN = 0.55       # parecido mínimo (correlación, -1 a 1) mientras se lo sigue cuadro a cuadro
+PLANTILLA_ADQUIRIR = 0.8   # y para encontrarlo de nuevo si no se lo vio en el último 0,1 s: más exigente,
+                           # para no tomar otra cosa parecida (otra persona) al perderlo
+PLANTILLA_LADO = 28        # px; se busca a la resolución en que el lado corto de la plantilla mide esto
+PLANTILLA_ESCALAS = (0.9, 1.0, 1.1)  # se prueba también un poco más chico y más grande (distancia)
+PLANTILLA_ADAPTA = 0.05    # cuánto se acerca la plantilla a lo visto cuando se parece mucho
 MODELO = None              # {"hist": array, "area": px², "razon": 0..1} o None si no se ha tocado
 FIGURA_COLOR = "#1e64dc"     # color del objeto, en hexadecimal RGB
 FIGURA_TONO_TOL = 10         # diferencia de tono aceptada (el tono de OpenCV va de 0 a 179)
@@ -197,6 +209,13 @@ FIJAR_EXPOSICION = True
 SELECCION_VENTANA = 241    # px; lado del cuadrado donde se busca el objeto tocado
 SELECCION_TOL = ((12, 6, 6), (20, 9, 9), (30, 13, 13), (42, 18, 18))  # (L, a, b) de Lab
 SELECCION_AREA_MIN = 30    # px^2; una zona más chica no se considera un objeto
+# Selección con recuadro: el objeto es lo que contrasta con el fondo del recuadro (su borde).
+# Contraste = distancia de color en Lab al fondo, con el brillo a la mitad de peso (para que la
+# luz desigual sobre el blanco no cuente como objeto). Umbral: Otsu, pero nunca menos que esto.
+SELECCION_CONTRASTE_MIN = 18
+# Al seguir con forma "cualquiera", la forma del contorno guardado (cv2.matchShapes) pesa junto
+# al tamaño: una diferencia de FORMA_DIF_MAX o más ya no se parece nada.
+FORMA_DIF_MAX = 0.6
 SELECCION_FORMA_CLARA = 0.85  # bajo este llenado de su mejor figura no es una figura: forma "cualquiera"
 # Al elegir entre varias figuras candidatas pesan más la forma y la cercanía que el color:
 # puntaje = PESO_FORMA·cobertura + PESO_CERCANIA·(1 - distancia/puerta) + PESO_COLOR·similitud
@@ -683,6 +702,14 @@ def apariencia(hsv, contorno):
     return {"hist": hist.astype(np.float32), "area": float(cv2.contourArea(contorno)), "razon": float(razon)}
 
 
+def parecido_forma(contorno, modelo):
+    """Parecido del contorno con la forma guardada en el modelo, de 0 a 1 (1 sin forma guardada)."""
+    if modelo.get("contorno") is None:
+        return 1.0
+    dif = cv2.matchShapes(contorno, modelo["contorno"], cv2.CONTOURS_MATCH_I1, 0)
+    return float(max(0.0, 1 - dif / FORMA_DIF_MAX))
+
+
 def parecido_hist(h1, h2):
     """Parecido de dos histogramas normalizados, de 0 (nada) a 1 (iguales)."""
     return float(max(0.0, 1 - cv2.compareHist(h1, h2, cv2.HISTCMP_BHATTACHARYYA)))
@@ -698,12 +725,98 @@ def parecido_tamano(ap, modelo):
     return float(0.6 * area + 0.4 * prop)
 
 
+def fijar_plantilla(frame_bgr, contorno):
+    """Guarda como plantilla el rectángulo del objeto y la deja en ARCHIVO_PLANTILLA."""
+    global PLANTILLA
+    x, y, w, h = cv2.boundingRect(contorno)
+    if w < 6 or h < 6:
+        PLANTILLA = None
+        return
+    recorte = frame_bgr[y:y + h, x:x + w].copy()
+    PLANTILLA = {"img": recorte.astype(np.float32), "escala": 1.0}
+    try:
+        cv2.imwrite(str(ARCHIVO_PLANTILLA), recorte)
+    except cv2.error:
+        pass
+
+
+def cargar_plantilla():
+    global PLANTILLA
+    img = cv2.imread(str(ARCHIVO_PLANTILLA), cv2.IMREAD_COLOR) if ARCHIVO_PLANTILLA.exists() else None
+    PLANTILLA = {"img": img.astype(np.float32), "escala": 1.0} if img is not None else None
+
+
+def buscar_plantilla(gris, centro=None, radio=None, minimo=PLANTILLA_MIN):
+    """
+    Candidato donde el video se parece más a la plantilla: cerca de centro (a menos de radio)
+    o, sin centro, en toda la imagen a media resolución. Prueba PLANTILLA_ESCALAS alrededor de
+    la escala actual. Para que sea rápido, se busca a la resolución en que la plantilla mide
+    ~PLANTILLA_LADO px de lado corto. Devuelve [candidato] o [] si el parecido es menor que minimo.
+    """
+    if PLANTILLA is None:
+        return []
+    pl = PLANTILLA["img"]
+    ph, pw = pl.shape[:2]
+    alto, ancho = gris.shape[:2]
+    f = min(max(PLANTILLA_LADO / (min(ph, pw) * PLANTILLA["escala"]), 0.2), 1.0)
+    if centro is None:
+        x0, y0, zona = 0, 0, gris
+    else:
+        m = radio + max(ph, pw) * PLANTILLA["escala"] * 0.6
+        x0, y0 = max(int(centro[0] - m), 0), max(int(centro[1] - m), 0)
+        zona = gris[y0:min(int(centro[1] + m), alto), x0:min(int(centro[0] + m), ancho)]
+    if f != 1.0:
+        zona = cv2.resize(zona, None, fx=f, fy=f, interpolation=cv2.INTER_AREA)
+    zona = zona.astype(np.float32)
+
+    mejor = None
+    # En toda la imagen solo a la escala actual (es lo más caro); cerca del objeto, varias
+    for k in (PLANTILLA_ESCALAS if centro is not None else (1.0,)):
+        esc = min(max(PLANTILLA["escala"] * k, 0.3), 3.0)
+        w, h = max(int(round(pw * esc * f)), 4), max(int(round(ph * esc * f)), 4)
+        if w >= zona.shape[1] or h >= zona.shape[0]:
+            continue
+        res = cv2.matchTemplate(zona, cv2.resize(pl, (w, h), interpolation=cv2.INTER_AREA), cv2.TM_CCOEFF_NORMED)
+        _, valor, _, (mx, my) = cv2.minMaxLoc(res)
+        if mejor is None or valor > mejor[0]:
+            mejor = (valor, esc, x0 + (mx + w / 2) / f, y0 + (my + h / 2) / f, w / f, h / f)
+    if mejor is None or mejor[0] < minimo:
+        return []
+    valor, esc, cx, cy, w, h = mejor
+    return [{
+        "tipo": "figura", "forma": "cualquiera", "plantilla": True,
+        "x": cx, "y": cy, "area": float(w * h), "escala": esc,
+        "cobertura": float(valor), "similitud_color": float(valor),
+        "poligono": np.array([[cx - w / 2, cy - h / 2], [cx + w / 2, cy - h / 2],
+                              [cx + w / 2, cy + h / 2], [cx - w / 2, cy + h / 2]], np.float32),
+    }]
+
+
+def actualizar_plantilla(gris, objetivo):
+    """Ajusta la escala y, si se parece mucho, acerca de a poco la plantilla a lo visto."""
+    if PLANTILLA is None or not objetivo.get("plantilla"):
+        return
+    PLANTILLA["escala"] = 0.7 * PLANTILLA["escala"] + 0.3 * objetivo["escala"]
+    if objetivo["cobertura"] < 0.8:
+        return
+    pl = PLANTILLA["img"]
+    w, h = pl.shape[1] * objetivo["escala"], pl.shape[0] * objetivo["escala"]
+    x0, y0 = int(round(objetivo["x"] - w / 2)), int(round(objetivo["y"] - h / 2))
+    x1, y1 = x0 + int(round(w)), y0 + int(round(h))
+    if x0 < 0 or y0 < 0 or x1 > gris.shape[1] or y1 > gris.shape[0]:
+        return
+    visto = cv2.resize(gris[y0:y1, x0:x1], (pl.shape[1], pl.shape[0]), interpolation=cv2.INTER_AREA)
+    PLANTILLA["img"] = (1 - PLANTILLA_ADAPTA) * pl + PLANTILLA_ADAPTA * visto.astype(np.float32)
+
+
 def guardar_modelo():
     """Guarda MODELO en ARCHIVO_MODELO, para que siga al reiniciar."""
     if MODELO is None:
         return
     datos = {"hist": [round(float(v), 6) for v in MODELO["hist"]], "area": MODELO["area"],
              "razon": MODELO["razon"], "bins": list(APARIENCIA_BINS)}
+    if MODELO.get("contorno") is not None:
+        datos["contorno"] = MODELO["contorno"].reshape(-1, 2).tolist()
     ARCHIVO_MODELO.write_text(json.dumps(datos), encoding="utf-8")
 
 
@@ -712,7 +825,8 @@ def cargar_modelo():
     try:
         d = json.loads(ARCHIVO_MODELO.read_text(encoding="utf-8"))
         if tuple(d["bins"]) == tuple(APARIENCIA_BINS):
-            MODELO = {"hist": np.array(d["hist"], np.float32), "area": float(d["area"]), "razon": float(d["razon"])}
+            MODELO = {"hist": np.array(d["hist"], np.float32), "area": float(d["area"]), "razon": float(d["razon"]),
+                      "contorno": np.array(d["contorno"], np.int32).reshape(-1, 1, 2) if d.get("contorno") else None}
     except (OSError, ValueError, KeyError, TypeError):
         pass
 
@@ -726,7 +840,8 @@ def actualizar_modelo(objetivo):
     a = APARIENCIA_ADAPTA
     MODELO = {"hist": (1 - a) * MODELO["hist"] + a * ap["hist"],
               "area": (1 - a) * MODELO["area"] + a * ap["area"],
-              "razon": (1 - a) * MODELO["razon"] + a * ap["razon"]}
+              "razon": (1 - a) * MODELO["razon"] + a * ap["razon"],
+              "contorno": MODELO.get("contorno")}  # la forma guardada no cambia
 
 
 def similitud_color(hsv, contorno):
@@ -837,6 +952,8 @@ def candidato_apariencia(c, hsv, descartes):
         tam = parecido_tamano(ap, MODELO) if MODELO is not None else 1.0
         if tam <= 0:
             return None
+        if MODELO is not None and MODELO.get("contorno") is not None:
+            tam = 0.5 * tam + 0.5 * parecido_forma(c, MODELO)
         return {"tipo": "figura", "forma": "cualquiera",
                 "x": mom["m10"] / mom["m00"], "y": mom["m01"] / mom["m00"],
                 "area": ap["area"], "cobertura": tam, "similitud_color": 1.0,
@@ -847,10 +964,12 @@ def candidato_apariencia(c, hsv, descartes):
     else:
         tam, col = parecido_tamano(ap, MODELO), parecido_hist(ap["hist"], MODELO["hist"])
         if tam <= 0:
-            descartes.append((*centro_de(c), f"tamaño x{ap['area'] / max(MODELO['area'], 1):.1f}"))
+            descartes.append((*centro_de(c), f"tam x{ap['area'] / max(MODELO['area'], 1):.1f}"))
             return None
+        if MODELO.get("contorno") is not None:  # tamaño y forma del contorno guardado
+            tam = 0.5 * tam + 0.5 * parecido_forma(c, MODELO)
         if col < APARIENCIA_MIN or (tam + col) / 2 < APARIENCIA_PUNTAJE_MIN:
-            descartes.append((*centro_de(c), f"apariencia {col:.2f} tamaño {tam:.2f}"))
+            descartes.append((*centro_de(c), f"apariencia {col:.2f} tam {tam:.2f}"))
             return None
     return {
         "tipo": "figura", "forma": "cualquiera",
@@ -1091,6 +1210,56 @@ class SeguidorObjetivo:
         self.luz.clear()
         mayor["por_silueta"] = False
         return mayor
+
+
+def segmentar_en_caja(frame_bgr, x0, y0, x1, y1):
+    """
+    El objeto dentro del recuadro (x0, y0)-(x1, y1): lo que contrasta con el fondo, tomado
+    como el color mediano del borde del recuadro. Se descartan las manchas cortadas por el
+    borde (fondo que quedó dentro) si hay otras, y se unen las partes del objeto (p. ej. pelo
+    y cara). Devuelve (contorno en coordenadas de la imagen, color BGR mediano) o None.
+    """
+    recorte = frame_bgr[y0:y1, x0:x1]
+    h, w = recorte.shape[:2]
+    if h < 8 or w < 8:
+        return None
+    lab = cv2.cvtColor(cv2.GaussianBlur(recorte, (5, 5), 0), cv2.COLOR_BGR2LAB).astype(np.float32)
+    m = max(2, min(h, w) // 20)  # ancho del borde que se toma como fondo
+    borde = np.concatenate([lab[:m].reshape(-1, 3), lab[-m:].reshape(-1, 3),
+                            lab[:, :m].reshape(-1, 3), lab[:, -m:].reshape(-1, 3)])
+    dif = lab - np.median(borde, axis=0)
+    dif[..., 0] *= 0.5
+    contraste = np.sqrt((dif ** 2).sum(axis=2))
+    c8 = np.clip(contraste * 2, 0, 255).astype(np.uint8)
+    otsu, _ = cv2.threshold(c8, 0, 255, cv2.THRESH_BINARY | cv2.THRESH_OTSU)
+    umbral = max(otsu / 2, SELECCION_CONTRASTE_MIN)
+    objeto = (contraste > umbral).astype(np.uint8) * 255
+    objeto = cv2.morphologyEx(objeto, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+    objeto = cv2.morphologyEx(objeto, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
+
+    n, etiquetas, stats, _ = cv2.connectedComponentsWithStats(objeto, connectivity=8)
+    if n <= 1:
+        return None
+    partes = list(range(1, n))
+    tocan = [e for e in partes if stats[e, 0] == 0 or stats[e, 1] == 0
+             or stats[e, 0] + stats[e, 2] == w or stats[e, 1] + stats[e, 3] == h]
+    toca_borde = len(tocan) == len(partes)  # el objeto (o lo único que hay) está cortado por el recuadro
+    if not toca_borde:
+        partes = [e for e in partes if e not in tocan]
+    mayor = max(stats[e, cv2.CC_STAT_AREA] for e in partes)
+    if mayor < SELECCION_AREA_MIN:
+        return None
+    partes = [e for e in partes if stats[e, cv2.CC_STAT_AREA] >= 0.1 * mayor]
+    zona = np.isin(etiquetas, partes).astype(np.uint8) * 255
+    if len(partes) > 1:  # unir las partes del objeto
+        k = max(3, min(h, w) // 8) | 1
+        zona = cv2.morphologyEx(zona, cv2.MORPH_CLOSE, np.ones((k, k), np.uint8))
+    contornos = cv2.findContours(zona, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]
+    contorno = max(contornos, key=cv2.contourArea)
+    relleno = np.zeros((h, w), np.uint8)
+    cv2.drawContours(relleno, [contorno], -1, 255, -1)
+    b, g, r = (int(v) for v in np.median(recorte[relleno > 0], axis=0))
+    return contorno + np.array([x0, y0], np.int32), (b, g, r), toca_borde
 
 
 def segmentar_sobre_blanco(frame_bgr, x, y):
@@ -1391,14 +1560,29 @@ def bucle_camara():
         if elegido is not None:
             seguidor.fijar(*elegido, t)
 
-        candidatos, mascara, descartes = detectar(frame)
+        gris = None
+        if OBJETIVO == "figura" and FIGURA_FORMA == "cualquiera" and PLANTILLA is not None:
+            # Forma libre con plantilla: se lo busca por su imagen, cerca de donde se lo sigue
+            # (las manchas sobre el fondo no se usan: no hace falta calcularlas)
+            gris = frame  # (en color)
+            mascara, descartes = np.zeros(frame.shape[:2], np.uint8), []
+            minimo = PLANTILLA_MIN if t - seguidor.t <= 0.1 else PLANTILLA_ADQUIRIR
+            if seguidor.pos is not None and t - seguidor.t <= seguidor.memoria():
+                radio = ancho * (PUERTA_BASE + PUERTA_POR_S * (t - seguidor.t))
+                candidatos = buscar_plantilla(gris, seguidor.pos, radio, minimo)
+            else:
+                candidatos = buscar_plantilla(gris, minimo=minimo)
+        else:
+            candidatos, mascara, descartes = detectar(frame)
         # La silueta sirve para el avión y la figura (el láser es más claro que su entorno, no más oscuro)
         silueta = None
-        if SILUETA_ACTIVA and OBJETIVO != "laser":
+        if SILUETA_ACTIVA and OBJETIVO != "laser" and gris is None:  # con plantilla no hace falta
             silueta = lambda centro, radio: detectar_silueta(frame, centro, radio)
         objetivo = seguidor.elegir(candidatos, t, ancho, silueta)
         if objetivo and OBJETIVO == "figura" and FIGURA_FORMA == "cualquiera":
             actualizar_modelo(objetivo)
+            if gris is not None:
+                actualizar_plantilla(gris, objetivo)
         if not objetivo and seguidor.pos is not None and OBJETIVO == "figura" and LUZ_ROJA:
             seguidor.registrar_luz(t, False)  # se lo espera sin verlo: la luz está apagada
         if objetivo and OBJETIVO == "figura" and LUZ_ROJA:
@@ -1570,7 +1754,9 @@ fieldset:disabled button,fieldset:disabled input{cursor:not-allowed}
 .grupo .nota{margin:12px 0 0}
 .grupo .campos + .campos{margin-top:12px}
 .aviso{color:var(--critical)}
-#video.muestrear{cursor:crosshair}
+#video.muestrear{cursor:crosshair;touch-action:none}
+.video-caja{position:relative}
+#recuadro{position:absolute;border:2px dashed #ff3df5;background:rgba(255,61,245,.12);pointer-events:none;display:none}
 #etapas{margin-bottom:16px}
 #control{margin-top:16px}
 .casilla{display:flex;align-items:center;gap:8px;margin-bottom:12px;font-size:13px;color:var(--text-2)}
@@ -1601,7 +1787,10 @@ fieldset:disabled button,fieldset:disabled input{cursor:not-allowed}
   <div class="col">
     <section class="card">
       <h2>Video en tiempo real <span class="num" id="tag-res">—</span></h2>
-      <img id="video" src="/video" alt="Video de la cámara con el objetivo detectado">
+      <div class="video-caja">
+        <img id="video" src="/video" alt="Video de la cámara con el objetivo detectado" draggable="false">
+        <div id="recuadro"></div>
+      </div>
       <p class="nota">Cruz = centro de la imagen · contorno magenta = objetivo · naranjo = seguido solo por su silueta ·
         caja «puerta» = zona alrededor de la posición anterior donde se acepta al objetivo
         (verde: encontrado · amarillo: se lo espera y crece · naranja: búsqueda por silueta) · flecha = error de posición · celeste = píxeles que cuentan como del color del objetivo (con la máscara activada)</p>
@@ -1760,10 +1949,11 @@ fieldset:disabled button,fieldset:disabled input{cursor:not-allowed}
             <input type="color" id="figura-color">
             <small id="figura-hsv">—</small></label>
         </div>
-        <p class="nota">Tocar el objeto en el video lo selecciona: se detecta su forma aproximada, se
-          toma su color y el seguimiento parte desde ahí. Si no se parece a ninguna figura (un rostro, una
-          botella) queda en «Cualquiera»: se aprende su apariencia (colores, tamaño y proporción) y se
-          sigue al objeto que más se le parece, actualizándola de a poco. Entre varias figuras pesan más la forma
+        <p class="nota">Arrastrar sobre el video dibuja un recuadro alrededor del objeto (o tocarlo lo
+          selecciona): dentro del recuadro se separa el objeto del fondo por contraste, se guardan su forma
+          aproximada, su tamaño y su posición, se toma su color y el seguimiento parte desde ahí. Si no se parece a ninguna figura (un rostro, una
+          botella) queda en «Cualquiera»: se guarda su imagen y se lo busca en el video comparándola, cerca
+          de su última posición (sirve aunque esté pegado a otra cosa, como una cara al cuerpo). Entre varias figuras pesan más la forma
           y la cercanía a la última posición que el color. Una mancha del color es el objetivo si cubre al menos la cobertura mínima de la figura más chica
           de esa forma que la encierra.</p>
         <div class="campos">
@@ -2282,13 +2472,45 @@ function mostrarHsv() {
 function puedeMuestrear() { return etapaActual === 2 && ajustes && ajustes.objetivo === 'figura'; }
 function marcarMuestreo() { $('video').classList.toggle('muestrear', !!puedeMuestrear()); }
 
-$('video').addEventListener('click', async e => {
+// En Calibrar con «Figura de otro color»: arrastrar sobre el video dibuja un recuadro alrededor del
+// objeto (se lo separa del fondo por contraste); un toque sin arrastrar selecciona el objeto tocado.
+let arrastre = null;
+function fraccion(e) {
+  const r = $('video').getBoundingClientRect();
+  return [Math.min(Math.max((e.clientX - r.left) / r.width, 0), 1), Math.min(Math.max((e.clientY - r.top) / r.height, 0), 1)];
+}
+function pintarRecuadro(a, b) {
+  const q = $('recuadro'), img = $('video');
+  q.style.left = (img.offsetLeft + Math.min(a[0], b[0]) * img.clientWidth) + 'px';
+  q.style.top = (img.offsetTop + Math.min(a[1], b[1]) * img.clientHeight) + 'px';
+  q.style.width = (Math.abs(b[0] - a[0]) * img.clientWidth) + 'px';
+  q.style.height = (Math.abs(b[1] - a[1]) * img.clientHeight) + 'px';
+  q.style.display = 'block';
+}
+$('video').addEventListener('pointerdown', e => {
   if (!puedeMuestrear()) return;
-  const r = e.target.getBoundingClientRect();
+  e.preventDefault();
+  $('video').setPointerCapture(e.pointerId);
+  arrastre = {ini: fraccion(e), px: [e.clientX, e.clientY]};
+});
+$('video').addEventListener('pointermove', e => {
+  if (arrastre) pintarRecuadro(arrastre.ini, fraccion(e));
+});
+$('video').addEventListener('pointerup', e => {
+  if (!arrastre) return;
+  const a = arrastre.ini, b = fraccion(e);
+  const movido = Math.hypot(e.clientX - arrastre.px[0], e.clientY - arrastre.px[1]) > 8;
+  arrastre = null;
+  seleccionarObjeto(movido ? {caja: [a[0], a[1], b[0], b[1]]} : {x: b[0], y: b[1]});
+});
+$('video').addEventListener('pointercancel', () => { arrastre = null; $('recuadro').style.display = 'none'; });
+
+async function seleccionarObjeto(cuerpo) {
   const msg = $('ajustes-msg');
+  msg.textContent = 'Buscando el objeto…';
   try {
     const resp = await fetch('/muestrear_color', {method: 'POST', headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({x: (e.clientX - r.left) / r.width, y: (e.clientY - r.top) / r.height})});
+      body: JSON.stringify(cuerpo)});
     const d = await resp.json();
     if (!resp.ok) { msg.textContent = 'Error: ' + d.error; return; }
     mostrarAjustes(d);
@@ -2296,13 +2518,17 @@ $('video').addEventListener('click', async e => {
     const sel = d.seleccion;
     msg.textContent = (sel
         ? `Objeto seleccionado: ${nombres[sel.forma]}`
-          + (sel.forma === 'cualquiera' ? ' (se sigue por su apariencia),' : ` (llena ${Math.round(sel.llenado[sel.forma] * 100)} %),`)
-          + ` ${sel.area} px² en (${sel.x}, ${sel.y}) · color ${d.figura_color}`
+          + (sel.forma === 'cualquiera' ? ' (se sigue por su apariencia y forma),' : ` (llena ${Math.round(sel.llenado[sel.forma] * 100)} %),`)
+          + ` ${sel.ancho}×${sel.alto} px, ${sel.area} px² en (${sel.x}, ${sel.y})`
+          + (sel.en_caja ? `, a (${sel.en_caja[0]}, ${sel.en_caja[1]}) px de la esquina del recuadro` : '')
+          + ` · color ${d.figura_color}`
         : `Color tomado del video: ${d.figura_color}`) + (d.aviso ? ' · ' + d.aviso : '');
   } catch (err) {
     msg.textContent = 'No se pudo seleccionar el objeto: sin conexión con la Raspberry';
+  } finally {
+    setTimeout(() => { $('recuadro').style.display = 'none'; }, 1500);
   }
-});
+}
 $('figura-color').addEventListener('change', e => enviarAjustes({figura_color: e.target.value}));
 for (const b of document.querySelectorAll('#formas button'))
   b.addEventListener('click', () => enviarAjustes({figura_forma: b.dataset.forma}));
@@ -2611,7 +2837,8 @@ def respuesta_ajustes(**extra):
 def muestrear_color():
     """
     POST {"x": 0..1, "y": 0..1}: selecciona el objeto tocado en el video (fracción del ancho y
-    del alto del último cuadro). Solo en la etapa Calibrar:
+    del alto del último cuadro), o {"caja": [x0, y0, x1, y1]} (fracciones): el objeto dentro
+    del recuadro, separado del fondo por contraste. Solo en la etapa Calibrar:
       - segmenta el objeto alrededor del punto y clasifica su forma aproximada;
       - toma su color (la mediana del objeto) y su forma como los de la figura;
       - el seguidor parte desde su posición, sin esperar la confirmación.
@@ -2620,11 +2847,18 @@ def muestrear_color():
     """
     global seleccion, MODELO
     datos = request.get_json(silent=True) or {}
+    caja = None
     try:
-        fx, fy = float(datos["x"]), float(datos["y"])
+        if "caja" in datos:
+            caja = [float(v) for v in datos["caja"]]
+            if len(caja) != 4:
+                raise ValueError
+            fx, fy = (caja[0] + caja[2]) / 2, (caja[1] + caja[3]) / 2
+        else:
+            fx, fy = float(datos["x"]), float(datos["y"])
     except (KeyError, TypeError, ValueError):
-        return jsonify(error="se esperaba la posición x, y como fracción de la imagen"), 400
-    if not (0 <= fx <= 1 and 0 <= fy <= 1):
+        return jsonify(error="se esperaba la posición x, y o el recuadro [x0, y0, x1, y1] como fracción de la imagen"), 400
+    if not (0 <= fx <= 1 and 0 <= fy <= 1) or (caja and not all(0 <= v <= 1 for v in caja)):
         return jsonify(error="la posición debe estar dentro de la imagen"), 400
 
     frame = ultimo_frame
@@ -2634,7 +2868,17 @@ def muestrear_color():
     x, y = min(int(fx * ancho), ancho - 1), min(int(fy * alto), alto - 1)
 
     avisos, elegido, info = [], None, None
-    objeto = segmentar_objeto(frame, x, y)
+    if caja:
+        cx0, cx1 = sorted((int(caja[0] * ancho), int(caja[2] * ancho)))
+        cy0, cy1 = sorted((int(caja[1] * alto), int(caja[3] * alto)))
+        objeto = segmentar_en_caja(frame, cx0, cy0, cx1, cy1)
+        if objeto is None:
+            return jsonify(error="no se distingue un objeto dentro del recuadro: dibújalo un poco más grande que el objeto, con fondo alrededor"), 422
+        objeto, toca_borde = objeto[:2], objeto[2]
+        if toca_borde:
+            avisos.append("lo seleccionado toca el borde del recuadro: si no es el objeto completo, dibuja el recuadro más grande")
+    else:
+        objeto = segmentar_objeto(frame, x, y)
     if objeto is not None:
         contorno, (b, g, r) = objeto
         forma, llenado = clasificar_forma(contorno)
@@ -2642,7 +2886,12 @@ def muestrear_color():
         mom = cv2.moments(contorno)
         cx, cy = (mom["m10"] / mom["m00"], mom["m01"] / mom["m00"]) if mom["m00"] else (x, y)
         elegido = (float(cx), float(cy))
-        info = {"forma": forma, "llenado": llenado, "area": round(float(area)), "x": round(cx), "y": round(cy)}
+        bx, by, bw, bh = cv2.boundingRect(contorno)
+        info = {"forma": forma, "llenado": llenado, "area": round(float(area)), "x": round(cx), "y": round(cy),
+                "ancho": int(bw), "alto": int(bh)}
+        if caja:  # posición original del objeto dentro del recuadro
+            info["caja"] = [cx0, cy0, cx1, cy1]
+            info["en_caja"] = [round(cx - cx0), round(cy - cy0)]
     else:
         parche = frame[max(y - 5, 0):y + 6, max(x - 5, 0):x + 6].reshape(-1, 3)
         b, g, r = (int(v) for v in np.median(parche, axis=0))
@@ -2658,6 +2907,7 @@ def muestrear_color():
         cambios["figura_forma"] = info["forma"]
         hsv = cv2.cvtColor(cv2.GaussianBlur(frame, (7, 7), 0), cv2.COLOR_BGR2HSV)
         modelo = apariencia(hsv, contorno)
+        modelo["contorno"] = contorno  # forma aproximada del objeto, para compararla al seguir
         # Que el objeto elegido pase los filtros de la figura
         if info["forma"] != "cualquiera":
             cobertura = round(max(0.3, llenado[info["forma"]] * 0.9), 2)
@@ -2680,6 +2930,7 @@ def muestrear_color():
             if modelo is not None:
                 MODELO = modelo
                 guardar_modelo()
+                fijar_plantilla(frame, contorno)
     except OSError as e:
         return jsonify(error=f"se aplicó, pero no se pudo guardar ({e})"), 500
     print(f"Objeto tocado en ({x}, {y}): {info or 'sin objeto'} · color {color} (HSV {color_hsv(color)})")
@@ -2689,6 +2940,7 @@ def muestrear_color():
 if __name__ == "__main__":
     cargar_ajustes()
     cargar_modelo()
+    cargar_plantilla()
     threading.Thread(target=bucle_camara, daemon=True).start()
     threading.Thread(target=bucle_video, daemon=True).start()
     app.run(host="0.0.0.0", port=PUERTO, threaded=True)
