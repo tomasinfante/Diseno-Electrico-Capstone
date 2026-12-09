@@ -132,8 +132,21 @@ PUERTA_POR_S = 3.0      # ...más lo que puede moverse por segundo, también en 
 # esa forma que la encierra. Eso mismo separa las formas: un círculo cubre 0.79 del cuadrado
 # que lo encierra y 0.60 del triángulo, un cuadrado 0.64 del círculo y 0.50 del triángulo, y
 # un triángulo 0.41 del círculo y 0.50 del rectángulo.
-FORMAS = ("circulo", "triangulo", "cuadrado")
+FORMAS = ("circulo", "triangulo", "cuadrado", "cualquiera")
 FIGURA_FORMA = "circulo"
+# Forma "cualquiera" (rostro, botella...): no se exige una figura geométrica. Al tocar el objeto
+# se aprende su apariencia (MODELO): histograma de color (tono, saturación y brillo), área y
+# proporción lado corto/lado largo. Cada mancha sobre el fondo se compara con él:
+#   - "cobertura" = parecido de tamaño y proporción (pesa como la forma en el puntaje),
+#   - "similitud_color" = parecido del histograma.
+# Mientras se lo sigue con buen parecido, el modelo se actualiza de a poco (giros, luz).
+APARIENCIA_MIN = 0.35      # parecido mínimo del histograma para ser candidato (0 a 1)
+APARIENCIA_PUNTAJE_MIN = 0.45  # y mínimo del promedio de parecido de tamaño y de histograma
+TAMANO_RAZON_MAX = 2.5     # el área puede cambiar hasta este factor respecto del modelo
+APARIENCIA_ADAPTA = 0.05   # cuánto se acerca el modelo a lo visto en cada cuadro seguido
+APARIENCIA_BINS = (12, 4, 4)  # divisiones del histograma en tono, saturación y brillo
+ARCHIVO_MODELO = Path(__file__).with_name("modelo_apariencia.json")
+MODELO = None              # {"hist": array, "area": px², "razon": 0..1} o None si no se ha tocado
 FIGURA_COLOR = "#1e64dc"     # color del objeto, en hexadecimal RGB
 FIGURA_TONO_TOL = 10         # diferencia de tono aceptada (el tono de OpenCV va de 0 a 179)
 FIGURA_SAT_MIN = 80          # saturación mínima de los píxeles del objeto (0 a 255)
@@ -171,7 +184,7 @@ FIJAR_EXPOSICION = True
 SELECCION_VENTANA = 241    # px; lado del cuadrado donde se busca el objeto tocado
 SELECCION_TOL = ((12, 6, 6), (20, 9, 9), (30, 13, 13), (42, 18, 18))  # (L, a, b) de Lab
 SELECCION_AREA_MIN = 30    # px^2; una zona más chica no se considera un objeto
-SELECCION_FORMA_CLARA = 0.75  # bajo este llenado de su mejor figura, la forma es dudosa (se avisa)
+SELECCION_FORMA_CLARA = 0.85  # bajo este llenado de su mejor figura no es una figura: forma "cualquiera"
 # Al elegir entre varias figuras candidatas pesan más la forma y la cercanía que el color:
 # puntaje = PESO_FORMA·cobertura + PESO_CERCANIA·(1 - distancia/puerta) + PESO_COLOR·similitud
 PESO_FORMA, PESO_CERCANIA, PESO_COLOR = 0.4, 0.4, 0.2
@@ -603,6 +616,65 @@ def figura_envolvente(c):
     return dibujar, {"poligono": poligono, "caja": (*poligono.min(axis=0), *poligono.max(axis=0))}
 
 
+def apariencia(hsv, contorno):
+    """Modelo de apariencia de la mancha: histograma HSV normalizado, área y proporción."""
+    x, y, w, h = cv2.boundingRect(contorno)
+    zona = np.zeros((h, w), np.uint8)
+    cv2.drawContours(zona, [contorno], -1, 255, -1, offset=(-x, -y))
+    hist = cv2.calcHist([hsv[y:y + h, x:x + w]], [0, 1, 2], zona, list(APARIENCIA_BINS),
+                        [0, 180, 0, 256, 0, 256]).ravel()
+    hist /= max(float(hist.sum()), 1.0)
+    lado1, lado2 = cv2.minAreaRect(contorno)[1]
+    razon = min(lado1, lado2) / max(lado1, lado2) if max(lado1, lado2) > 0 else 1.0
+    return {"hist": hist.astype(np.float32), "area": float(cv2.contourArea(contorno)), "razon": float(razon)}
+
+
+def parecido_hist(h1, h2):
+    """Parecido de dos histogramas normalizados, de 0 (nada) a 1 (iguales)."""
+    return float(max(0.0, 1 - cv2.compareHist(h1, h2, cv2.HISTCMP_BHATTACHARYYA)))
+
+
+def parecido_tamano(ap, modelo):
+    """Parecido de área y proporción con el modelo, de 0 a 1 (0 si el área cambió demasiado)."""
+    razon_area = max(ap["area"], 1) / max(modelo["area"], 1)
+    if not 1 / TAMANO_RAZON_MAX <= razon_area <= TAMANO_RAZON_MAX:
+        return 0.0
+    area = 1 - abs(np.log(razon_area)) / np.log(TAMANO_RAZON_MAX)
+    prop = 1 - min(abs(ap["razon"] - modelo["razon"]) / 0.5, 1.0)
+    return float(0.6 * area + 0.4 * prop)
+
+
+def guardar_modelo():
+    """Guarda MODELO en ARCHIVO_MODELO, para que siga al reiniciar."""
+    if MODELO is None:
+        return
+    datos = {"hist": [round(float(v), 6) for v in MODELO["hist"]], "area": MODELO["area"],
+             "razon": MODELO["razon"], "bins": list(APARIENCIA_BINS)}
+    ARCHIVO_MODELO.write_text(json.dumps(datos), encoding="utf-8")
+
+
+def cargar_modelo():
+    global MODELO
+    try:
+        d = json.loads(ARCHIVO_MODELO.read_text(encoding="utf-8"))
+        if tuple(d["bins"]) == tuple(APARIENCIA_BINS):
+            MODELO = {"hist": np.array(d["hist"], np.float32), "area": float(d["area"]), "razon": float(d["razon"])}
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+
+
+def actualizar_modelo(objetivo):
+    """Acerca el modelo de a poco a la apariencia del objetivo seguido (si se parece bien)."""
+    global MODELO
+    ap = objetivo.get("apariencia")
+    if MODELO is None or ap is None or objetivo.get("por_silueta") or objetivo.get("similitud_color", 0) < 0.6:
+        return
+    a = APARIENCIA_ADAPTA
+    MODELO = {"hist": (1 - a) * MODELO["hist"] + a * ap["hist"],
+              "area": (1 - a) * MODELO["area"] + a * ap["area"],
+              "razon": (1 - a) * MODELO["razon"] + a * ap["razon"]}
+
+
 def similitud_color(hsv, contorno):
     """
     Qué tanto se parece el color medio de la mancha a FIGURA_COLOR, de 0 a 1: por el tono o,
@@ -655,6 +727,12 @@ def detectar_figura(color, descartes, hsv=None, fondo=None):
                 descartes.append((*centro_de(c), f"rodeado {rodeado:.2f}"))
                 continue
 
+        if FIGURA_FORMA == "cualquiera":
+            candidato = candidato_apariencia(c, hsv, descartes)
+            if candidato:
+                candidatos.append(candidato)
+            continue
+
         dibujar_env, datos = figura_envolvente(c)
         if dibujar_env is None:
             descartes.append((*centro_de(c), datos))
@@ -687,6 +765,33 @@ def detectar_figura(color, descartes, hsv=None, fondo=None):
         })
 
     return candidatos
+
+
+def candidato_apariencia(c, hsv, descartes):
+    """
+    Candidato de forma "cualquiera": la mancha se compara con el modelo de apariencia. Sin
+    modelo (no se ha tocado el objeto) vale cualquier mancha y se compara solo su color.
+    """
+    mom = cv2.moments(c)
+    if not mom["m00"]:
+        return None
+    ap = apariencia(hsv, c)
+    if MODELO is None:
+        tam, col = 1.0, similitud_color(hsv, c)
+    else:
+        tam, col = parecido_tamano(ap, MODELO), parecido_hist(ap["hist"], MODELO["hist"])
+        if tam <= 0:
+            descartes.append((*centro_de(c), f"tamaño x{ap['area'] / max(MODELO['area'], 1):.1f}"))
+            return None
+        if col < APARIENCIA_MIN or (tam + col) / 2 < APARIENCIA_PUNTAJE_MIN:
+            descartes.append((*centro_de(c), f"apariencia {col:.2f} tamaño {tam:.2f}"))
+            return None
+    return {
+        "tipo": "figura", "forma": "cualquiera",
+        "x": mom["m10"] / mom["m00"], "y": mom["m01"] / mom["m00"],
+        "area": ap["area"], "cobertura": tam, "similitud_color": col,
+        "poligono": cv2.boxPoints(cv2.minAreaRect(c)), "apariencia": ap,
+    }
 
 
 def desplazar(candidato, dx, dy):
@@ -836,6 +941,9 @@ class SeguidorObjetivo:
             self.pendiente, self.cuenta = None, 0
             return None
         mayor = max(candidatos, key=lambda c: c["area"])
+        if all("apariencia" in c for c in candidatos):
+            # Forma cualquiera: sin otra pista, el que más se parece al modelo, no el más grande
+            mayor = max(candidatos, key=lambda c: PESO_FORMA * c["cobertura"] + PESO_COLOR * c["similitud_color"])
         if self.origen is not None and all("cobertura" in c for c in candidatos):
             # Figura: se prefiere la de mejor forma cerca de donde se la vio o se la tocó
             radio = ancho * ORIGEN_RADIO
@@ -1157,6 +1265,8 @@ def bucle_camara():
         if SILUETA_ACTIVA and OBJETIVO != "laser":
             silueta = lambda centro, radio: detectar_silueta(frame, centro, radio)
         objetivo = seguidor.elegir(candidatos, t, ancho, silueta)
+        if objetivo and OBJETIVO == "figura" and FIGURA_FORMA == "cualquiera":
+            actualizar_modelo(objetivo)
         error = calcular_error(objetivo["x"], objetivo["y"], ancho, alto, meta["fov"]) if objetivo else None
 
         # Búsqueda -> Seguimiento apenas aparece el objetivo (ya confirmado por el seguidor)
@@ -1503,13 +1613,16 @@ fieldset:disabled button,fieldset:disabled input{cursor:not-allowed}
               <button type="button" data-forma="circulo">Círculo</button>
               <button type="button" data-forma="triangulo">Triángulo</button>
               <button type="button" data-forma="cuadrado">Cuadrado</button>
+              <button type="button" data-forma="cualquiera">Cualquiera</button>
             </div></div>
           <label class="campo"><span>Color</span>
             <input type="color" id="figura-color">
             <small id="figura-hsv">—</small></label>
         </div>
         <p class="nota">Tocar el objeto en el video lo selecciona: se detecta su forma aproximada, se
-          toma su color y el seguimiento parte desde ahí. Entre varias figuras pesan más la forma
+          toma su color y el seguimiento parte desde ahí. Si no se parece a ninguna figura (un rostro, una
+          botella) queda en «Cualquiera»: se aprende su apariencia (colores, tamaño y proporción) y se
+          sigue al objeto que más se le parece, actualizándola de a poco. Entre varias figuras pesan más la forma
           y la cercanía a la última posición que el color. Una mancha del color es el objetivo si cubre al menos la cobertura mínima de la figura más chica
           de esa forma que la encierra.</p>
         <div class="campos">
@@ -2011,10 +2124,11 @@ $('video').addEventListener('click', async e => {
     const d = await resp.json();
     if (!resp.ok) { msg.textContent = 'Error: ' + d.error; return; }
     mostrarAjustes(d);
-    const nombres = {circulo: 'círculo', triangulo: 'triángulo', cuadrado: 'cuadrado'};
+    const nombres = {circulo: 'círculo', triangulo: 'triángulo', cuadrado: 'cuadrado', cualquiera: 'forma libre'};
     const sel = d.seleccion;
     msg.textContent = (sel
-        ? `Objeto seleccionado: ${nombres[sel.forma]} (llena ${Math.round(sel.llenado[sel.forma] * 100)} %),`
+        ? `Objeto seleccionado: ${nombres[sel.forma]}`
+          + (sel.forma === 'cualquiera' ? ' (se sigue por su apariencia),' : ` (llena ${Math.round(sel.llenado[sel.forma] * 100)} %),`)
           + ` ${sel.area} px² en (${sel.x}, ${sel.y}) · color ${d.figura_color}`
         : `Color tomado del video: ${d.figura_color}`) + (d.aviso ? ' · ' + d.aviso : '');
   } catch (err) {
@@ -2325,7 +2439,7 @@ def muestrear_color():
     Si no se distingue un objeto, solo toma el color de un cuadrado de 11 x 11 px.
     Baja la saturación mínima, la cobertura mínima o el área mínima si el objeto no las cumple.
     """
-    global seleccion
+    global seleccion, MODELO
     datos = request.get_json(silent=True) or {}
     try:
         fx, fy = float(datos["x"]), float(datos["y"])
@@ -2357,15 +2471,20 @@ def muestrear_color():
     color = f"#{r:02x}{g:02x}{b:02x}"
 
     cambios = {"figura_color": color}
+    modelo = None
     if info:
-        cambios["figura_forma"] = info["forma"]
+        # Forma poco definida (rostro, botella...): se sigue por su apariencia, sin figura
         if llenado[info["forma"]] < SELECCION_FORMA_CLARA:
-            avisos.append("forma poco definida: revisa la forma elegida")
+            info["forma"] = "cualquiera"
+        cambios["figura_forma"] = info["forma"]
+        hsv = cv2.cvtColor(cv2.GaussianBlur(frame, (7, 7), 0), cv2.COLOR_BGR2HSV)
+        modelo = apariencia(hsv, contorno)
         # Que el objeto elegido pase los filtros de la figura
-        cobertura = round(max(0.3, llenado[info["forma"]] * 0.9), 2)
-        if cobertura < FIGURA_COBERTURA_MIN:
-            cambios["figura_cobertura_min"] = cobertura
-            avisos.append(f"cobertura mínima bajada a {cobertura}")
+        if info["forma"] != "cualquiera":
+            cobertura = round(max(0.3, llenado[info["forma"]] * 0.9), 2)
+            if cobertura < FIGURA_COBERTURA_MIN:
+                cambios["figura_cobertura_min"] = cobertura
+                avisos.append(f"cobertura mínima bajada a {cobertura}")
         if info["area"] * 0.5 < FIGURA_AREA_MIN:
             cambios["figura_area_min"] = max(1, round(info["area"] * 0.5))
             avisos.append(f"área mínima bajada a {cambios['figura_area_min']} px²")
@@ -2379,6 +2498,9 @@ def muestrear_color():
                 return jsonify(error="el objeto solo se puede elegir en la etapa Calibrar"), 409
             aplicar_ajustes(cambios, guardar=True)
             seleccion = elegido
+            if modelo is not None:
+                MODELO = modelo
+                guardar_modelo()
     except OSError as e:
         return jsonify(error=f"se aplicó, pero no se pudo guardar ({e})"), 500
     print(f"Objeto tocado en ({x}, {y}): {info or 'sin objeto'} · color {color} (HSV {color_hsv(color)})")
@@ -2387,6 +2509,7 @@ def muestrear_color():
 
 if __name__ == "__main__":
     cargar_ajustes()
+    cargar_modelo()
     threading.Thread(target=bucle_camara, daemon=True).start()
     threading.Thread(target=bucle_video, daemon=True).start()
     app.run(host="0.0.0.0", port=PUERTO, threaded=True)
