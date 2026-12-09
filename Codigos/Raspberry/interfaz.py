@@ -145,6 +145,21 @@ CUADRADO_TOL = 0.25          # el cuadrado acepta lado corto / lado largo desde 
 GRIS_SAT_MAX = 50
 GRIS_BRILLO_TOL = 50
 
+# Selección del objeto tocándolo en el video (etapa Calibrar): alrededor del punto tocado se
+# rellena la zona de color parecido (en Lab, con tolerancias de la más estricta a la más amplia,
+# mientras no se escape al fondo), se clasifica su forma y se toma su color. El seguidor parte
+# desde esa posición, sin esperar la confirmación.
+SELECCION_VENTANA = 241    # px; lado del cuadrado donde se busca el objeto tocado
+SELECCION_TOL = ((12, 6, 6), (20, 9, 9), (30, 13, 13), (42, 18, 18))  # (L, a, b) de Lab
+SELECCION_AREA_MIN = 30    # px^2; una zona más chica no se considera un objeto
+SELECCION_FORMA_CLARA = 0.75  # bajo este llenado de su mejor figura, la forma es dudosa (se avisa)
+# Al elegir entre varias figuras candidatas pesan más la forma y la cercanía que el color:
+# puntaje = PESO_FORMA·cobertura + PESO_CERCANIA·(1 - distancia/puerta) + PESO_COLOR·similitud
+PESO_FORMA, PESO_CERCANIA, PESO_COLOR = 0.4, 0.4, 0.2
+COLOR_DIF_MAX = 30         # diferencia media de tono con la que la similitud de color llega a 0
+ORIGEN_RADIO = 0.25        # anchos de imagen; sin objetivo, se prefieren las figuras a esta distancia
+                           # de la última posición conocida (o la tocada) antes que la más grande
+
 # Qué se sigue: "triangulo" (la figura triangular roja), "laser" (el círculo del láser) o
 # "figura" (la figura de forma y color elegidos)
 OBJETIVOS = ("triangulo", "laser", "figura")
@@ -186,6 +201,7 @@ info_video = {"jpg_kb": 0.0, "fps_video": 0.0, "video_ms": 0.0}
 hay_cuadro = threading.Condition()         # la detección dejó un cuadro para el hilo del video
 cuadro_video = None                        # (frame, objetivo, error, fps, mascara, descartes, puertas)
 ultimo_frame = None                        # último cuadro de la cámara, sin dibujar (para tomar colores)
+seleccion = None                           # (x, y) del objeto tocado en el video, para el seguidor
 estado = None
 historial = deque(maxlen=HISTORIAL_MAX)  # [id, t, detectado, ex, ey, fps]
 
@@ -336,7 +352,7 @@ def detectar(frame_bgr):
     descartes = []
     if OBJETIVO == "figura":
         color = mascara_color(hsv)
-        return detectar_figura(color, descartes), color, descartes
+        return detectar_figura(color, descartes, hsv), color, descartes
 
     rojo = mascara_roja(hsv)
     if OBJETIVO == "laser":
@@ -503,7 +519,26 @@ def figura_envolvente(c):
     return dibujar, {"poligono": poligono, "caja": (*poligono.min(axis=0), *poligono.max(axis=0))}
 
 
-def detectar_figura(color, descartes):
+def similitud_color(hsv, contorno):
+    """
+    Qué tanto se parece el color medio de la mancha a FIGURA_COLOR, de 0 a 1: por el tono o,
+    si el color elegido no tiene tono, por el brillo.
+    """
+    x, y, w, h = cv2.boundingRect(contorno)
+    zona = np.zeros((h, w), np.uint8)
+    cv2.drawContours(zona, [contorno], -1, 255, -1, offset=(-x, -y))
+    h0, s0, v0 = color_hsv(FIGURA_COLOR)
+    pix = hsv[y:y + h, x:x + w][zona > 0]
+    if not len(pix):
+        return 0.0
+    if s0 < GRIS_SAT_MAX:
+        return float(max(0.0, 1 - abs(float(np.median(pix[:, 2])) - v0) / 100))
+    dif = np.abs(pix[:, 0].astype(np.int16) - h0)
+    dif = np.minimum(dif, 180 - dif)  # el tono es circular
+    return float(max(0.0, 1 - float(np.median(dif)) / COLOR_DIF_MAX))
+
+
+def detectar_figura(color, descartes, hsv=None):
     """
     Candidatos a figura de color FIGURA_COLOR y forma FIGURA_FORMA: manchas del color que
     cubren al menos FIGURA_COBERTURA_MIN de la figura envolvente de esa forma. Cada uno es un
@@ -542,6 +577,7 @@ def detectar_figura(color, descartes):
         mom = cv2.moments(c)
         candidatos.append({
             "tipo": "figura",
+            "similitud_color": similitud_color(hsv, c) if hsv is not None else 1.0,
             "forma": FIGURA_FORMA,
             "x": mom["m10"] / mom["m00"],
             "y": mom["m01"] / mom["m00"],
@@ -612,6 +648,15 @@ class SeguidorObjetivo:
         self.area_sil = None   # área de su silueta, medida mientras se lo ve por color
         self.t_ref = -1e9      # instante de esa medición
         self.puertas = []      # cajas usadas en el último cuadro: (tipo, (x, y), radio), para dibujarlas
+        self.origen = None     # última posición conocida o la tocada en el video: sin objetivo, se
+                               # prefieren las figuras cercanas a ella
+
+    def fijar(self, x, y, t):
+        """Parte siguiendo al objeto en (x, y), elegido tocándolo en el video: sin confirmación."""
+        self.pos, self.t, self.t_color = (x, y), t, t
+        self.origen = (x, y)
+        self.pendiente, self.cuenta = None, 0
+        self.area_sil, self.t_ref = None, -1e9
 
     @staticmethod
     def _distancia(candidato, pos):
@@ -621,6 +666,19 @@ class SeguidorObjetivo:
     def _en_caja(candidato, pos, radio):
         """True si el candidato está dentro de la caja de lado 2·radio centrada en pos."""
         return abs(candidato["x"] - pos[0]) <= radio and abs(candidato["y"] - pos[1]) <= radio
+
+    def _mejor(self, candidatos, pos, radio):
+        """
+        El candidato que es el objetivo cerca de pos. Con figuras, el de mejor puntaje: la forma
+        (cobertura) y la cercanía pesan más que el color; con los demás objetivos, el más cercano.
+        """
+        if all("cobertura" in c for c in candidatos):
+            def puntaje(c):
+                cercania = max(0.0, 1 - self._distancia(c, pos) / max(radio, 1.0))
+                return (PESO_FORMA * min(c["cobertura"], 1.0) + PESO_CERCANIA * cercania
+                        + PESO_COLOR * c.get("similitud_color", 1.0))
+            return max(candidatos, key=puntaje)
+        return min(candidatos, key=lambda c: self._distancia(c, pos))
 
     def _medir_silueta(self, silueta, elegido, t):
         """Mide (cada SILUETA_REF_S) el área de la silueta del objetivo visto por color."""
@@ -664,8 +722,9 @@ class SeguidorObjetivo:
             self.puertas.append(("color", self.pos, puerta))
             cerca = [c for c in candidatos if self._en_caja(c, self.pos, puerta)]
             if cerca:
-                elegido = min(cerca, key=lambda c: self._distancia(c, self.pos))
+                elegido = self._mejor(cerca, self.pos, puerta)
                 self.pos, self.t, self.t_color = (elegido["x"], elegido["y"]), t, t
+                self.origen = self.pos
                 self._medir_silueta(silueta, elegido, t)
                 elegido["por_silueta"] = False
                 return elegido
@@ -677,6 +736,12 @@ class SeguidorObjetivo:
             self.pendiente, self.cuenta = None, 0
             return None
         mayor = max(candidatos, key=lambda c: c["area"])
+        if self.origen is not None and all("cobertura" in c for c in candidatos):
+            # Figura: se prefiere la de mejor forma cerca de donde se la vio o se la tocó
+            radio = ancho * ORIGEN_RADIO
+            cercanos = [c for c in candidatos if self._en_caja(c, self.origen, radio)]
+            if cercanos:
+                mayor = self._mejor(cercanos, self.origen, radio)
         cerca = self.pendiente is not None and self._distancia(mayor, self.pendiente) <= ancho * 2 * PUERTA_BASE
         self.cuenta = self.cuenta + 1 if cerca else 1
         self.pendiente = (mayor["x"], mayor["y"])
@@ -688,6 +753,64 @@ class SeguidorObjetivo:
         self.pendiente, self.cuenta = None, 0
         mayor["por_silueta"] = False
         return mayor
+
+
+def segmentar_objeto(frame_bgr, x, y):
+    """
+    Zona del objeto que contiene al punto (x, y): se rellena desde ahí el color parecido (Lab)
+    con tolerancias cada vez más amplias y se queda la más amplia que no se escapa al fondo
+    (no toca el borde del cuadrado de búsqueda, salvo donde coincide con el de la imagen).
+    Devuelve (contorno en coordenadas de la imagen, color BGR mediano) o None.
+    """
+    alto, ancho = frame_bgr.shape[:2]
+    m = SELECCION_VENTANA // 2
+    x0, y0, x1, y1 = max(x - m, 0), max(y - m, 0), min(x + m + 1, ancho), min(y + m + 1, alto)
+    recorte = frame_bgr[y0:y1, x0:x1]
+    lab = cv2.medianBlur(cv2.cvtColor(cv2.GaussianBlur(recorte, (5, 5), 0), cv2.COLOR_BGR2LAB), 5)
+    h, w = lab.shape[:2]
+    bordes = [x0 > 0, x1 < ancho, y0 > 0, y1 < alto]  # izquierda, derecha, arriba, abajo interiores
+    kernel = np.ones((5, 5), np.uint8)
+
+    mejor = None
+    for tol in SELECCION_TOL:
+        relleno = np.zeros((h + 2, w + 2), np.uint8)
+        cv2.floodFill(lab, relleno, (x - x0, y - y0), 0, tol, tol,
+                      4 | cv2.FLOODFILL_FIXED_RANGE | cv2.FLOODFILL_MASK_ONLY | (255 << 8))
+        zona = cv2.morphologyEx(relleno[1:-1, 1:-1], cv2.MORPH_CLOSE, kernel)
+        se_escapa = ((bordes[0] and zona[:, 0].any()) or (bordes[1] and zona[:, -1].any())
+                     or (bordes[2] and zona[0, :].any()) or (bordes[3] and zona[-1, :].any()))
+        if se_escapa or cv2.countNonZero(zona) > 0.5 * h * w:
+            break  # con esta tolerancia ya se mezcla con el fondo: vale la anterior
+        if cv2.countNonZero(zona) >= SELECCION_AREA_MIN:
+            mejor = zona
+    if mejor is None:
+        return None
+
+    contornos = cv2.findContours(mejor, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]
+    contorno = max(contornos, key=cv2.contourArea)
+    b, g, r = (int(v) for v in np.median(recorte[mejor > 0], axis=0))
+    return contorno + np.array([x0, y0], np.int32), (b, g, r)
+
+
+def clasificar_forma(contorno):
+    """
+    Forma aproximada del contorno: la figura (círculo, triángulo o cuadrado) que mejor llena,
+    medido como área del contorno / área de la figura más chica de esa forma que lo encierra.
+    Devuelve (forma, {forma: llenado}).
+    """
+    area = cv2.contourArea(contorno)
+    (_, _), r = cv2.minEnclosingCircle(contorno)
+    area_tri, _ = cv2.minEnclosingTriangle(cv2.convexHull(contorno))
+    lado1, lado2 = cv2.minAreaRect(contorno)[1]
+    razon = min(lado1, lado2) / max(lado1, lado2) if max(lado1, lado2) > 0 else 0.0
+    llenado = {
+        "circulo": area / (np.pi * r * r) if r > 0 else 0.0,
+        "triangulo": area / area_tri if area_tri > 0 else 0.0,
+        # Un rectángulo alargado no es un cuadrado: se castiga según cuánto se aleja
+        "cuadrado": area / (lado1 * lado2) * min(1.0, razon / (1 - CUADRADO_TOL)) if lado1 * lado2 > 0 else 0.0,
+    }
+    llenado = {k: round(float(min(v, 1.0)), 3) for k, v in llenado.items()}
+    return max(llenado, key=llenado.get), llenado
 
 
 def calcular_error(x, y, ancho, alto, fov):
@@ -855,7 +978,7 @@ def bucle_video():
 
 
 def bucle_camara():
-    global id_frame, estado, etapa, cuadro_video, ultimo_frame
+    global id_frame, estado, etapa, cuadro_video, ultimo_frame, seleccion
 
     camara = CamaraPi()
     uart = abrir_uart()
@@ -885,6 +1008,10 @@ def bucle_camara():
         if OBJETIVO != tipo_seguido:  # se eligió otro objetivo: se olvida al anterior
             tipo_seguido = OBJETIVO
             seguidor.reiniciar()
+        with lock:  # objeto tocado en el video: el seguimiento parte desde ahí
+            elegido, seleccion = seleccion, None
+        if elegido is not None:
+            seguidor.fijar(*elegido, t)
 
         candidatos, mascara, descartes = detectar(frame)
         # La silueta sirve para el avión y la figura (el láser es más claro que su entorno, no más oscuro)
@@ -1236,8 +1363,9 @@ fieldset:disabled button,fieldset:disabled input{cursor:not-allowed}
             <input type="color" id="figura-color">
             <small id="figura-hsv">—</small></label>
         </div>
-        <p class="nota">También se puede tocar el objeto en el video para tomar su color.
-          Una mancha del color es el objetivo si cubre al menos la cobertura mínima de la figura más chica
+        <p class="nota">Tocar el objeto en el video lo selecciona: se detecta su forma aproximada, se
+          toma su color y el seguimiento parte desde ahí. Entre varias figuras pesan más la forma
+          y la cercanía a la última posición que el color. Una mancha del color es el objetivo si cubre al menos la cobertura mínima de la figura más chica
           de esa forma que la encierra.</p>
         <div class="campos">
           <label class="campo"><span>Tolerancia de tono (FIGURA_TONO_TOL)</span>
@@ -1715,9 +1843,14 @@ $('video').addEventListener('click', async e => {
     const d = await resp.json();
     if (!resp.ok) { msg.textContent = 'Error: ' + d.error; return; }
     mostrarAjustes(d);
-    msg.textContent = `Color tomado del video: ${d.figura_color}` + (d.aviso ? ' · ' + d.aviso : '');
+    const nombres = {circulo: 'círculo', triangulo: 'triángulo', cuadrado: 'cuadrado'};
+    const sel = d.seleccion;
+    msg.textContent = (sel
+        ? `Objeto seleccionado: ${nombres[sel.forma]} (llena ${Math.round(sel.llenado[sel.forma] * 100)} %),`
+          + ` ${sel.area} px² en (${sel.x}, ${sel.y}) · color ${d.figura_color}`
+        : `Color tomado del video: ${d.figura_color}`) + (d.aviso ? ' · ' + d.aviso : '');
   } catch (err) {
-    msg.textContent = 'No se pudo tomar el color: sin conexión con la Raspberry';
+    msg.textContent = 'No se pudo seleccionar el objeto: sin conexión con la Raspberry';
   }
 });
 $('figura-color').addEventListener('change', e => enviarAjustes({figura_color: e.target.value}));
@@ -2002,10 +2135,15 @@ def respuesta_ajustes(**extra):
 @app.route("/muestrear_color", methods=["POST"])
 def muestrear_color():
     """
-    POST {"x": 0..1, "y": 0..1}: toma como color de la figura el del último cuadro en ese
-    punto (fracción del ancho y del alto), con la mediana de un cuadrado de 11 x 11 px.
-    Solo en la etapa Calibrar. Si el color es menos saturado que FIGURA_SAT_MIN, la baja.
+    POST {"x": 0..1, "y": 0..1}: selecciona el objeto tocado en el video (fracción del ancho y
+    del alto del último cuadro). Solo en la etapa Calibrar:
+      - segmenta el objeto alrededor del punto y clasifica su forma aproximada;
+      - toma su color (la mediana del objeto) y su forma como los de la figura;
+      - el seguidor parte desde su posición, sin esperar la confirmación.
+    Si no se distingue un objeto, solo toma el color de un cuadrado de 11 x 11 px.
+    Baja la saturación mínima, la cobertura mínima o el área mínima si el objeto no las cumple.
     """
+    global seleccion
     datos = request.get_json(silent=True) or {}
     try:
         fx, fy = float(datos["x"]), float(datos["y"])
@@ -2019,25 +2157,50 @@ def muestrear_color():
         return jsonify(error="todavía no hay imagen de la cámara"), 503
     alto, ancho = frame.shape[:2]
     x, y = min(int(fx * ancho), ancho - 1), min(int(fy * alto), alto - 1)
-    parche = frame[max(y - 5, 0):y + 6, max(x - 5, 0):x + 6].reshape(-1, 3)
-    b, g, r = (int(v) for v in np.median(parche, axis=0))
+
+    avisos, elegido, info = [], None, None
+    objeto = segmentar_objeto(frame, x, y)
+    if objeto is not None:
+        contorno, (b, g, r) = objeto
+        forma, llenado = clasificar_forma(contorno)
+        area = cv2.contourArea(contorno)
+        mom = cv2.moments(contorno)
+        cx, cy = (mom["m10"] / mom["m00"], mom["m01"] / mom["m00"]) if mom["m00"] else (x, y)
+        elegido = (float(cx), float(cy))
+        info = {"forma": forma, "llenado": llenado, "area": round(float(area)), "x": round(cx), "y": round(cy)}
+    else:
+        parche = frame[max(y - 5, 0):y + 6, max(x - 5, 0):x + 6].reshape(-1, 3)
+        b, g, r = (int(v) for v in np.median(parche, axis=0))
+        avisos.append("no se distingue un objeto: solo se tomó el color")
     color = f"#{r:02x}{g:02x}{b:02x}"
 
     cambios = {"figura_color": color}
-    aviso = ""
+    if info:
+        cambios["figura_forma"] = info["forma"]
+        if llenado[info["forma"]] < SELECCION_FORMA_CLARA:
+            avisos.append("forma poco definida: revisa la forma elegida")
+        # Que el objeto elegido pase los filtros de la figura
+        cobertura = round(max(0.3, llenado[info["forma"]] * 0.9), 2)
+        if cobertura < FIGURA_COBERTURA_MIN:
+            cambios["figura_cobertura_min"] = cobertura
+            avisos.append(f"cobertura mínima bajada a {cobertura}")
+        if info["area"] * 0.5 < FIGURA_AREA_MIN:
+            cambios["figura_area_min"] = max(1, round(info["area"] * 0.5))
+            avisos.append(f"área mínima bajada a {cambios['figura_area_min']} px²")
     _, s, _ = color_hsv(color)
     if GRIS_SAT_MAX <= s and s * 0.7 < FIGURA_SAT_MIN:
         cambios["figura_sat_min"] = max(GRIS_SAT_MAX, round(s * 0.7))
-        aviso = f"saturación mínima bajada a {cambios['figura_sat_min']}"
+        avisos.append(f"saturación mínima bajada a {cambios['figura_sat_min']}")
     try:
         with lock:
             if etapa != CALIBRAR:
-                return jsonify(error="el color solo se puede tomar en la etapa Calibrar"), 409
+                return jsonify(error="el objeto solo se puede elegir en la etapa Calibrar"), 409
             aplicar_ajustes(cambios, guardar=True)
+            seleccion = elegido
     except OSError as e:
         return jsonify(error=f"se aplicó, pero no se pudo guardar ({e})"), 500
-    print(f"Color de la figura tomado del video en ({x}, {y}): {color} (HSV {color_hsv(color)})")
-    return respuesta_ajustes(aviso=aviso)
+    print(f"Objeto tocado en ({x}, {y}): {info or 'sin objeto'} · color {color} (HSV {color_hsv(color)})")
+    return respuesta_ajustes(aviso=" · ".join(avisos), seleccion=info)
 
 
 if __name__ == "__main__":
