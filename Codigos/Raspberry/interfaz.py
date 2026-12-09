@@ -145,6 +145,25 @@ CUADRADO_TOL = 0.25          # el cuadrado acepta lado corto / lado largo desde 
 GRIS_SAT_MAX = 50
 GRIS_BRILLO_TOL = 50
 
+# Fondo blanco: el objeto desconocido se presenta sobre un fondo blanco, así que se lo separa
+# como "lo que no es blanco" en vez de buscar un color. Es fondo lo poco saturado y con un brillo
+# cercano al del blanco del propio cuadro (se mide en cada cuadro: la cámara se mueve y la luz
+# cambia). Una mancha solo es candidata si está rodeada de blanco: así se descarta lo que queda
+# fuera del fondo (bordes, la sala, personas). A ~2 m, 10 cm del objeto son ~26 px.
+FONDO_BLANCO = True        # en el modo figura, separar los objetos del fondo blanco
+FONDO_SAT_MAX = 50         # saturación máxima del fondo (0 a 255)
+FONDO_BRILLO_TOL = 40      # cuánto más oscuro que el blanco de su alrededor puede ser el fondo
+FONDO_BRILLO_REL = 0.5     # y nunca menos que esta fracción del blanco del cuadro (la sala no es fondo)
+FONDO_VENTANA = 64         # px; alrededor donde se mide el blanco local (mayor que el objeto)
+FONDO_RODEADO_MIN = 0.75   # parte mínima del entorno de la mancha que debe ser fondo blanco
+FONDO_PERCENTIL = 90       # percentil del brillo de los píxeles poco saturados que se toma como blanco
+FONDO_FRAC_MIN = 0.05      # si menos de esta parte del cuadro es poco saturada, no hay fondo blanco a la vista
+
+# Al pasar a Seguimiento se fijan la exposición, la ganancia y el balance de blancos que tenía la
+# cámara: el fondo blanco engaña a la exposición automática y un destello rojo la haría cambiar
+# en cada parpadeo. Se liberan al salir de Seguimiento.
+FIJAR_EXPOSICION = True
+
 # Selección del objeto tocándolo en el video (etapa Calibrar): alrededor del punto tocado se
 # rellena la zona de color parecido (en Lab, con tolerancias de la más estricta a la más amplia,
 # mientras no se escape al fondo), se clasifica su forma y se toma su color. El seguidor parte
@@ -230,6 +249,7 @@ class CamaraPi:
         self.picam2.configure(config)
         self.picam2.start()
         time.sleep(1.0)
+        self.ultima_meta = None
 
         props = self.picam2.camera_properties
         tamano = tuple(props.get("PixelArraySize", (0, 0)))
@@ -253,6 +273,25 @@ class CamaraPi:
         except Exception as e:  # la cámara sigue funcionando con la exposición que tenía
             print(f"No se pudo fijar la compensación de exposición ({e})")
 
+    def fijar_exposicion(self, fijar):
+        """
+        fijar=True: deja fijas la exposición, la ganancia y el balance de blancos que tiene ahora
+        la cámara (los del último cuadro). fijar=False: vuelven a ser automáticos.
+        """
+        try:
+            if fijar:
+                md = self.ultima_meta or {}
+                controles = {"AeEnable": False, "AwbEnable": False}
+                for k in ("ExposureTime", "AnalogueGain", "ColourGains"):
+                    if md.get(k) is not None:
+                        controles[k] = md[k]
+                self.picam2.set_controls(controles)
+            else:
+                self.picam2.set_controls({"AeEnable": True, "AwbEnable": True})
+            print(f"Exposición y balance de blancos {'fijos' if fijar else 'automáticos'}")
+        except Exception as e:  # la cámara sigue con lo que tenía
+            print(f"No se pudo {'fijar' if fijar else 'liberar'} la exposición ({e})")
+
     def leer(self):
         req = self.picam2.capture_request()
         try:
@@ -260,6 +299,7 @@ class CamaraPi:
             meta = req.get_metadata()
         finally:
             req.release()
+        self.ultima_meta = meta
 
         duracion = meta.get("FrameDuration")  # µs
         recorte = meta.get("ScalerCrop")       # (x, y, ancho, alto) en píxeles del sensor
@@ -335,6 +375,45 @@ def mascara_color(hsv):
     return banda(bajo, alto)
 
 
+def mascara_fondo(hsv):
+    """
+    (fondo, objetos): fondo = blanco del cuadro (poco saturado y con brillo cercano al del
+    blanco, medido en este cuadro); objetos = todo lo demás. Sin fondo blanco a la vista
+    (muy poco del cuadro es poco saturado) ambos quedan vacíos.
+    """
+    muestra = hsv[::4, ::4].reshape(-1, 3)
+    brillo = muestra[muestra[:, 1] <= FONDO_SAT_MAX, 2]
+    if len(brillo) < FONDO_FRAC_MIN * len(muestra):
+        vacia = np.zeros(hsv.shape[:2], np.uint8)
+        return vacia, vacia.copy()
+    blanco = float(np.percentile(brillo, FONDO_PERCENTIL))
+    # Blanco local: el brillo del cuadro con los objetos oscuros rellenados por su alrededor
+    # (cierre morfológico de ~64 px, más que el objeto a 2 m; a 1/4 de resolución). Así un lado
+    # del fondo menos iluminado sigue siendo fondo y un objeto gris no se confunde con él. El
+    # cierre no agranda las manchas brillantes (un reflejo o la luz encendida del objeto).
+    alto, ancho = hsv.shape[:2]
+    v = hsv[:, :, 2]
+    local = cv2.morphologyEx(cv2.resize(v, (ancho // 4, alto // 4), interpolation=cv2.INTER_AREA),
+                             cv2.MORPH_CLOSE, np.ones((FONDO_VENTANA // 4, FONDO_VENTANA // 4), np.uint8))
+    local = cv2.resize(local, (ancho, alto), interpolation=cv2.INTER_LINEAR)
+    fondo = cv2.inRange(hsv, (0, 0, int(blanco * FONDO_BRILLO_REL)), (179, FONDO_SAT_MAX, 255))
+    fondo &= cv2.compare(v.astype(np.int16) + FONDO_BRILLO_TOL, local.astype(np.int16), cv2.CMP_GE)
+    return fondo, cv2.bitwise_not(fondo)
+
+
+def rodeado_de_blanco(contorno, fondo):
+    """Parte de un anillo alrededor del contorno que es fondo blanco (0 a 1)."""
+    alto, ancho = fondo.shape
+    x, y, w, h = cv2.boundingRect(contorno)
+    m = max(3, int(0.15 * max(w, h)))  # ancho del anillo, proporcional al tamaño de la mancha
+    x0, y0, x1, y1 = max(x - m, 0), max(y - m, 0), min(x + w + m, ancho), min(y + h + m, alto)
+    dentro = np.zeros((y1 - y0, x1 - x0), np.uint8)
+    cv2.drawContours(dentro, [contorno], -1, 255, -1, offset=(-x0, -y0))
+    anillo = cv2.subtract(cv2.dilate(dentro, np.ones((2 * m + 1, 2 * m + 1), np.uint8)), dentro)
+    total = cv2.countNonZero(anillo)
+    return cv2.countNonZero(cv2.bitwise_and(anillo, fondo[y0:y1, x0:x1])) / total if total else 0.0
+
+
 def detectar(frame_bgr):
     """
     Busca en el cuadro los candidatos a ser el objetivo elegido en la etapa Calibrar (OBJETIVO):
@@ -351,6 +430,11 @@ def detectar(frame_bgr):
 
     descartes = []
     if OBJETIVO == "figura":
+        if FONDO_BLANCO:
+            # Las candidatas son lo que no es blanco; su forma se mide en esa silueta y el color
+            # solo suma al puntaje del seguidor
+            fondo, objetos = mascara_fondo(hsv)
+            return detectar_figura(objetos, descartes, hsv, fondo), objetos, descartes
         color = mascara_color(hsv)
         return detectar_figura(color, descartes, hsv), color, descartes
 
@@ -538,11 +622,13 @@ def similitud_color(hsv, contorno):
     return float(max(0.0, 1 - float(np.median(dif)) / COLOR_DIF_MAX))
 
 
-def detectar_figura(color, descartes, hsv=None):
+def detectar_figura(color, descartes, hsv=None, fondo=None):
     """
     Candidatos a figura de color FIGURA_COLOR y forma FIGURA_FORMA: manchas del color que
     cubren al menos FIGURA_COBERTURA_MIN de la figura envolvente de esa forma. Cada uno es un
     dict con el centroide (x, y), el área, la cobertura medida y la figura envolvente.
+    Con `fondo` (fondo blanco), `color` son los objetos sobre él y además cada mancha debe estar
+    rodeada de blanco en al menos FONDO_RODEADO_MIN.
     """
     limpia = limpiar(color)
     # La cobertura se cuenta en la máscara solo con los huecos cerrados: la apertura de
@@ -550,10 +636,24 @@ def detectar_figura(color, descartes, hsv=None):
     cerrada = cv2.morphologyEx(color, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8), iterations=2)
     alto, ancho = limpia.shape
     candidatos = []
-    for c in cv2.findContours(limpia, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]:
+    if fondo is None:
+        contornos = cv2.findContours(limpia, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]
+    else:
+        # Sobre fondo blanco los objetos quedan dentro de un hueco de lo que está fuera del fondo
+        # (la sala rodea al blanco): se toman los bordes exteriores de todas las manchas, también
+        # las que están dentro de un hueco, y se saltan las enormes (lo que rodea al fondo)
+        contornos, jerarquia = cv2.findContours(limpia, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
+        contornos = [c for c, h in zip(contornos, jerarquia[0] if jerarquia is not None else [])
+                     if h[3] < 0 and cv2.contourArea(c) < 0.3 * alto * ancho]
+    for c in contornos:
         area = cv2.contourArea(c)
         if area < FIGURA_AREA_MIN:
             continue
+        if fondo is not None:
+            rodeado = rodeado_de_blanco(c, fondo)
+            if rodeado < FONDO_RODEADO_MIN:
+                descartes.append((*centro_de(c), f"rodeado {rodeado:.2f}"))
+                continue
 
         dibujar_env, datos = figura_envolvente(c)
         if dibujar_env is None:
@@ -755,13 +855,50 @@ class SeguidorObjetivo:
         return mayor
 
 
+def segmentar_sobre_blanco(frame_bgr, x, y):
+    """
+    El objeto tocado sobre el fondo blanco: la mancha de "lo que no es blanco" que contiene al
+    punto (o la más cercana a menos de 8 px), si está rodeada de blanco. Devuelve
+    (contorno, color BGR mediano) o None.
+    """
+    hsv = cv2.cvtColor(cv2.GaussianBlur(frame_bgr, (7, 7), 0), cv2.COLOR_BGR2HSV)
+    fondo, objetos = mascara_fondo(hsv)
+    objetos = cv2.morphologyEx(objetos, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
+    n, etiquetas, stats, _ = cv2.connectedComponentsWithStats(objetos, connectivity=8)
+    alto, ancho = objetos.shape
+    zona = etiquetas[max(y - 8, 0):y + 9, max(x - 8, 0):x + 9]
+    if not zona.any():
+        return None
+    if etiquetas[y, x]:
+        e = etiquetas[y, x]
+    else:  # se tocó justo al lado: la mancha más cercana
+        ys, xs = np.nonzero(zona)
+        i = int(np.argmin((ys - min(y, 8)) ** 2 + (xs - min(x, 8)) ** 2))
+        e = zona[ys[i], xs[i]]
+    if stats[e, cv2.CC_STAT_AREA] < SELECCION_AREA_MIN or stats[e, cv2.CC_STAT_AREA] > 0.3 * alto * ancho:
+        return None
+    ex, ey, ew, eh = stats[e, :4]
+    mancha = (etiquetas[ey:ey + eh, ex:ex + ew] == e).astype(np.uint8) * 255
+    contorno = max(cv2.findContours(mancha, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE,
+                                    offset=(int(ex), int(ey)))[0], key=cv2.contourArea)
+    if rodeado_de_blanco(contorno, fondo) < FONDO_RODEADO_MIN:
+        return None
+    b, g, r = (int(v) for v in np.median(frame_bgr[ey:ey + eh, ex:ex + ew][mancha > 0], axis=0))
+    return contorno, (b, g, r)
+
+
 def segmentar_objeto(frame_bgr, x, y):
     """
     Zona del objeto que contiene al punto (x, y): se rellena desde ahí el color parecido (Lab)
     con tolerancias cada vez más amplias y se queda la más amplia que no se escapa al fondo
     (no toca el borde del cuadrado de búsqueda, salvo donde coincide con el de la imagen).
     Devuelve (contorno en coordenadas de la imagen, color BGR mediano) o None.
+    Con FONDO_BLANCO se intenta antes separar el objeto del fondo blanco.
     """
+    if FONDO_BLANCO:
+        objeto = segmentar_sobre_blanco(frame_bgr, x, y)
+        if objeto is not None:
+            return objeto
     alto, ancho = frame_bgr.shape[:2]
     m = SELECCION_VENTANA // 2
     x0, y0, x1, y1 = max(x - m, 0), max(y - m, 0), min(x + m + 1, ancho), min(y + m + 1, alto)
@@ -987,6 +1124,7 @@ def bucle_camara():
     seguidor = SeguidorObjetivo()
     tipo_seguido = OBJETIVO
     ev_aplicado = 0.0
+    exposicion_fija = False
     llegadas = deque()  # instantes de llegada del último segundo
 
     while True:
@@ -1027,6 +1165,13 @@ def bucle_camara():
                 etapa = SEGUIMIENTO
                 print("Objetivo detectado: Búsqueda -> Seguimiento")
             etapa_frame = etapa
+
+        # Exposición y balance de blancos fijos mientras se sigue al objetivo (efecto desde el
+        # próximo cuadro); automáticos en las demás etapas
+        fijar = FIJAR_EXPOSICION and etapa_frame == SEGUIMIENTO
+        if fijar != exposicion_fija and hasattr(camara, "fijar_exposicion"):
+            camara.fijar_exposicion(fijar)
+            exposicion_fija = fijar
 
         # La UART va antes de dibujar y codificar el JPEG, para no atrasar el control de la ESP
         ex, ey = (round(error[0], 1), round(error[1], 1)) if error else (None, None)
@@ -1381,8 +1526,24 @@ fieldset:disabled button,fieldset:disabled input{cursor:not-allowed}
             <input type="number" id="figura-area-min" min="1" step="1" required>
             <small>Manchas del color más pequeñas se descartan</small></label>
         </div>
+        <h3>Fondo blanco</h3>
+        <label class="casilla"><input type="checkbox" id="fondo-blanco">
+          El objeto está sobre un fondo blanco: buscarlo como lo que no es blanco (el color solo ayuda a elegir)</label>
+        <div class="campos">
+          <label class="campo"><span>Saturación máxima del fondo (FONDO_SAT_MAX)</span>
+            <input type="number" id="fondo-sat-max" min="0" max="255" step="1" required>
+            <small>0 a 255 · subirlo si partes del fondo se pintan como objeto</small></label>
+          <label class="campo"><span>Sombra aceptada en el fondo (FONDO_BRILLO_TOL)</span>
+            <input type="number" id="fondo-brillo-tol" min="5" max="255" step="1" required>
+            <small>cuánto más oscuro que el blanco de su alrededor puede verse el fondo · subirlo si las sombras se pintan,
+              bajarlo si un objeto claro no aparece</small></label>
+          <label class="campo"><span>Rodeado de blanco (FONDO_RODEADO_MIN)</span>
+            <input type="number" id="fondo-rodeado-min" min="0.3" max="1" step="0.01" required>
+            <small>parte del entorno de la mancha que debe ser fondo · descarta lo que queda fuera del fondo</small></label>
+        </div>
         <p class="nota">Etiquetas sobre una mancha descartada: «cobertura» es la parte de la figura envolvente
-          que cubre el color, bajo la mínima · en el cuadrado, «lados» es lado corto/lado largo, muy distinto de 1.</p>
+          que cubre la mancha, bajo la mínima · en el cuadrado, «lados» es lado corto/lado largo, muy distinto de 1 ·
+          «rodeado» es la parte de su entorno que es fondo blanco, bajo la mínima.</p>
       </div>
 
       <div class="grupo" data-objetivos="triangulo figura">
@@ -1411,6 +1572,8 @@ fieldset:disabled button,fieldset:disabled input{cursor:not-allowed}
             <input type="number" id="exposicion-ev" min="-4" max="4" step="0.25" required>
             <small>positiva aclara: para objetivos a contraluz</small></label>
         </div>
+        <label class="casilla"><input type="checkbox" id="fijar-exposicion">
+          Fijar la exposición y el balance de blancos durante el Seguimiento (los que tenía la cámara al empezar)</label>
       </div>
 
       <div class="botones">
@@ -1779,6 +1942,11 @@ function mostrarAjustes(a) {
   $('silueta-max-s').value = a.silueta_max_s;
   $('isosceles-tol').value = a.isosceles_tol;
   $('exposicion-ev').value = a.exposicion_ev;
+  $('fijar-exposicion').checked = a.fijar_exposicion;
+  $('fondo-blanco').checked = a.fondo_blanco;
+  $('fondo-sat-max').value = a.fondo_sat_max;
+  $('fondo-brillo-tol').value = a.fondo_brillo_tol;
+  $('fondo-rodeado-min').value = a.fondo_rodeado_min;
   $('figura-color').value = a.figura_color;
   $('figura-tono-tol').value = a.figura_tono_tol;
   $('figura-sat-min').value = a.figura_sat_min;
@@ -1866,7 +2034,10 @@ $('form-ajustes').addEventListener('submit', e => {
                  ocupacion_max: Number($('ocupacion-max').value), isosceles_tol: Number($('isosceles-tol').value),
                  silueta_activa: $('silueta-activa').checked, silueta_contraste: Number($('silueta-contraste').value),
                  silueta_max_s: Number($('silueta-max-s').value),
-                 exposicion_ev: Number($('exposicion-ev').value),
+                 exposicion_ev: Number($('exposicion-ev').value), fijar_exposicion: $('fijar-exposicion').checked,
+                 fondo_blanco: $('fondo-blanco').checked, fondo_sat_max: Number($('fondo-sat-max').value),
+                 fondo_brillo_tol: Number($('fondo-brillo-tol').value),
+                 fondo_rodeado_min: Number($('fondo-rodeado-min').value),
                  figura_tono_tol: Number($('figura-tono-tol').value), figura_sat_min: Number($('figura-sat-min').value),
                  figura_cobertura_min: Number($('figura-cobertura-min').value),
                  figura_area_min: Number($('figura-area-min').value)});
@@ -1966,6 +2137,9 @@ AJUSTES_NUMERICOS = {
     "silueta_contraste": (5, 255, 0),
     "silueta_max_s": (0.1, 10, 2),
     "exposicion_ev": (-4, 4, 2),
+    "fondo_sat_max": (0, 255, 0),
+    "fondo_brillo_tol": (5, 255, 0),
+    "fondo_rodeado_min": (0.3, 1, 3),
     "figura_tono_tol": (1, 90, 0),
     "figura_sat_min": (0, 255, 0),
     "figura_cobertura_min": (0.3, 1, 3),
@@ -1986,6 +2160,9 @@ def ajustes_actuales():
             "tono_max": TONO_MAX, "sat_min": SAT_MIN, "brillo_min": BRILLO_MIN,
             "relleno_min": RELLENO_MIN, "exposicion_ev": EXPOSICION_EV, "ver_mascara": VER_MASCARA,
             "ocupacion_max": OCUPACION_MAX, "isosceles_tol": ISOSCELES_TOL,
+            "fijar_exposicion": FIJAR_EXPOSICION, "fondo_blanco": FONDO_BLANCO,
+            "fondo_sat_max": FONDO_SAT_MAX, "fondo_brillo_tol": FONDO_BRILLO_TOL,
+            "fondo_rodeado_min": FONDO_RODEADO_MIN,
             "silueta_activa": SILUETA_ACTIVA, "silueta_contraste": SILUETA_CONTRASTE, "silueta_max_s": SILUETA_MAX_S,
             "figura_forma": FIGURA_FORMA, "figura_color": FIGURA_COLOR, "figura_tono_tol": FIGURA_TONO_TOL,
             "figura_sat_min": FIGURA_SAT_MIN, "figura_cobertura_min": FIGURA_COBERTURA_MIN,
@@ -2023,8 +2200,9 @@ def validar_ajustes(datos):
     if not (isinstance(a["figura_color"], str) and re.fullmatch(r"#[0-9a-fA-F]{6}", a["figura_color"])):
         raise ValueError('figura_color debe ser un color "#rrggbb"')
     a["figura_color"] = a["figura_color"].lower()
-    if not isinstance(a["silueta_activa"], bool):
-        raise ValueError("silueta_activa debe ser true o false")
+    for k in ("silueta_activa", "fijar_exposicion", "fondo_blanco"):
+        if not isinstance(a[k], bool):
+            raise ValueError(f"{k} debe ser true o false")
     if not isinstance(a["ver_mascara"], bool):
         raise ValueError("ver_mascara debe ser true o false")
     for k, (minimo, maximo, decimales) in AJUSTES_NUMERICOS.items():
@@ -2049,6 +2227,7 @@ def aplicar_ajustes(datos, guardar, cambiar_perfil=True):
     global OMEGA_MAX, KP_PAN, KI_PAN, KP_TILT, KI_TILT
     global TONO_MAX, SAT_MIN, BRILLO_MIN, RELLENO_MIN, EXPOSICION_EV, VER_MASCARA
     global OCUPACION_MAX, ISOSCELES_TOL, SILUETA_ACTIVA, SILUETA_CONTRASTE, SILUETA_MAX_S
+    global FIJAR_EXPOSICION, FONDO_BLANCO, FONDO_SAT_MAX, FONDO_BRILLO_TOL, FONDO_RODEADO_MIN
     global FIGURA_FORMA, FIGURA_COLOR, FIGURA_TONO_TOL, FIGURA_SAT_MIN, FIGURA_COBERTURA_MIN, FIGURA_AREA_MIN
     nuevo = datos.get("objetivo", OBJETIVO)
     perfiles = dict(PERFILES)
@@ -2065,6 +2244,9 @@ def aplicar_ajustes(datos, guardar, cambiar_perfil=True):
     RELLENO_MIN, EXPOSICION_EV, VER_MASCARA = a["relleno_min"], a["exposicion_ev"], a["ver_mascara"]
     OCUPACION_MAX, ISOSCELES_TOL = a["ocupacion_max"], a["isosceles_tol"]
     SILUETA_ACTIVA, SILUETA_CONTRASTE = a["silueta_activa"], a["silueta_contraste"]
+    FIJAR_EXPOSICION, FONDO_BLANCO = a["fijar_exposicion"], a["fondo_blanco"]
+    FONDO_SAT_MAX, FONDO_BRILLO_TOL = a["fondo_sat_max"], a["fondo_brillo_tol"]
+    FONDO_RODEADO_MIN = a["fondo_rodeado_min"]
     SILUETA_MAX_S = a["silueta_max_s"]
     OBJETIVO, AREA_MIN, PROPORCION_TOL = a["objetivo"], a["area_min"], a["proporcion_tol"]
     AREA_MIN_LASER, CIRCULARIDAD_MIN = a["area_min_laser"], a["circularidad_min"]
