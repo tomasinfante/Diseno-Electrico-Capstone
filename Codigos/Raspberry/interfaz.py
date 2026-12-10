@@ -159,18 +159,35 @@ TAMANO_RAZON_MAX = 2.5     # el área puede cambiar hasta este factor respecto d
 APARIENCIA_ADAPTA = 0.05   # cuánto se acerca el modelo a lo visto en cada cuadro seguido
 APARIENCIA_BINS = (12, 4, 4)  # divisiones del histograma en tono, saturación y brillo
 ARCHIVO_MODELO = Path(__file__).with_name("modelo_apariencia.json")
-# Plantilla: la imagen del objeto seleccionado (en color: separa caras o cosas de forma parecida). Con forma "cualquiera" el objeto se busca
-# comparando esa imagen con el video (correlación normalizada), cerca de su última posición o, si
-# no se lo sigue, en toda la imagen a media resolución. Sirve aunque el objeto esté pegado a otra
-# cosa (una cara al cuerpo), donde separarlo del fondo blanco no basta.
+# Plantilla: la imagen del objeto seleccionado. Con forma "cualquiera" el objeto se busca
+# comparando esa imagen con el video (correlación normalizada, en gris). Sirve aunque el objeto
+# esté pegado a otra cosa (una cara al cuerpo), donde separarlo del fondo blanco no basta.
+#   - Se busca cerca de la posición predicha (última posición + velocidad · tiempo sin verlo):
+#     si algo lo tapa se lo sigue esperando PLANTILLA_MEMORIA_S por donde debería ir.
+#   - Si la imagen entera no coincide, se compara por partes (grilla de 3 x 3): cada parte que
+#     coincide vota por el centro; con PARTES_MIN votos de acuerdo vale (tapado en parte).
+#   - La plantilla se actualiza de a poco solo cuando se lo ve entero y muy parecido; se guarda
+#     también la original y se compara con ambas, para que no se aleje del objeto real.
+#   - El costo depende de la zona de búsqueda, no del objeto: la zona se reduce a lo más
+#     PLANTILLA_ZONA_PX píxeles y luego se afina la posición en un recorte a resolución completa.
+#   - Perdido, se lo busca en toda la imagen uno de cada PLANTILLA_GLOBAL_CADA cuadros, con un
+#     umbral más exigente y confirmando el color.
 ARCHIVO_PLANTILLA = Path(__file__).with_name("plantilla.png")
-PLANTILLA = None           # {"img": gris float32, "escala": tamaño actual / tamaño al seleccionar}
+PLANTILLA = None           # {"gris", "gris_original", "color", "escala", "id"}
 PLANTILLA_MIN = 0.55       # parecido mínimo (correlación, -1 a 1) mientras se lo sigue cuadro a cuadro
-PLANTILLA_ADQUIRIR = 0.8   # y para encontrarlo de nuevo si no se lo vio en el último 0,1 s: más exigente,
-                           # para no tomar otra cosa parecida (otra persona) al perderlo
-PLANTILLA_LADO = 28        # px; se busca a la resolución en que el lado corto de la plantilla mide esto
+PLANTILLA_REAPARECE = 0.65 # para aceptarlo cerca de la predicción tras no verlo (> 0,1 s)
+PLANTILLA_ADQUIRIR = 0.8   # para encontrarlo en toda la imagen: no tomar otra cosa parecida
+PLANTILLA_COLOR_MIN = 0.6  # parecido mínimo de colores (histograma) al encontrarlo en toda la imagen
+PLANTILLA_MEMORIA_S = 1.5  # s; cuánto se lo espera tapado, buscándolo donde debería ir
+PLANTILLA_RADIO = (0.06, 0.5, 0.35)  # radio de búsqueda: base + crecimiento por s, máximo (anchos)
+PLANTILLA_ZONA_PX = 160 * 120  # píxeles máximos de la zona donde se busca (define el costo)
+PLANTILLA_LADO = 28        # px; no hace falta que el lado corto de la plantilla mida más que esto
+PLANTILLA_LADO_MIN = 8     # px; ni menos que esto (se baja menos la resolución)
+PLANTILLA_GLOBAL_CADA = 3  # perdido, se busca en toda la imagen uno de cada estos cuadros
 PLANTILLA_ESCALAS = (0.9, 1.0, 1.1)  # se prueba también un poco más chico y más grande (distancia)
 PLANTILLA_ADAPTA = 0.05    # cuánto se acerca la plantilla a lo visto cuando se parece mucho
+PARTE_MIN = 0.6            # parecido mínimo de una parte de la grilla para votar
+PARTES_MIN = 3             # votos de acuerdo (de 9) para aceptar una posición tapada en parte
 MODELO = None              # {"hist": array, "area": px², "razon": 0..1} o None si no se ha tocado
 FIGURA_COLOR = "#1e64dc"     # color del objeto, en hexadecimal RGB
 FIGURA_TONO_TOL = 10         # diferencia de tono aceptada (el tono de OpenCV va de 0 a 179)
@@ -211,7 +228,8 @@ SELECCION_TOL = ((12, 6, 6), (20, 9, 9), (30, 13, 13), (42, 18, 18))  # (L, a, b
 SELECCION_AREA_MIN = 30    # px^2; una zona más chica no se considera un objeto
 # Selección con recuadro: el objeto es lo que contrasta con el fondo del recuadro (su borde).
 # Contraste = distancia de color en Lab al fondo, con el brillo a la mitad de peso (para que la
-# luz desigual sobre el blanco no cuente como objeto). Umbral: Otsu, pero nunca menos que esto.
+# luz desigual sobre el blanco no cuente como objeto). Umbral: lo que varía el borde (mediana +
+# 6 desviaciones), pero nunca menos que esto.
 SELECCION_CONTRASTE_MIN = 18
 # Al seguir con forma "cualquiera", la forma del contorno guardado (cv2.matchShapes) pesa junto
 # al tamaño: una diferencia de FORMA_DIF_MAX o más ya no se parece nada.
@@ -725,6 +743,26 @@ def parecido_tamano(ap, modelo):
     return float(0.6 * area + 0.4 * prop)
 
 
+def hist_colores(bgr):
+    """
+    Histograma de colores (normalizado): qué colores tiene, sin importar dónde. Tono y
+    saturación de los píxeles con color; los casi grises (su tono es ruido) van aparte, por brillo.
+    """
+    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
+    con_color = cv2.inRange(hsv, (0, GRIS_SAT_MAX, 30), (179, 255, 255))
+    tonos = cv2.calcHist([hsv], [0, 1], con_color, [18, 3], [0, 180, GRIS_SAT_MAX, 256]).ravel()
+    grises = cv2.calcHist([hsv], [2], cv2.bitwise_not(con_color), [4], [0, 256]).ravel()
+    hist = np.concatenate([tonos, grises])
+    return (hist / max(float(hist.sum()), 1.0)).astype(np.float32)
+
+
+def _nueva_plantilla(recorte_bgr):
+    global PLANTILLA
+    gris = cv2.cvtColor(recorte_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    PLANTILLA = {"gris": gris, "gris_original": gris.copy(), "hist": hist_colores(recorte_bgr),
+                 "escala": 1.0, "id": (PLANTILLA["id"] + 1) if PLANTILLA else 1}
+
+
 def fijar_plantilla(frame_bgr, contorno):
     """Guarda como plantilla el rectángulo del objeto y la deja en ARCHIVO_PLANTILLA."""
     global PLANTILLA
@@ -733,7 +771,7 @@ def fijar_plantilla(frame_bgr, contorno):
         PLANTILLA = None
         return
     recorte = frame_bgr[y:y + h, x:x + w].copy()
-    PLANTILLA = {"img": recorte.astype(np.float32), "escala": 1.0}
+    _nueva_plantilla(recorte)
     try:
         cv2.imwrite(str(ARCHIVO_PLANTILLA), recorte)
     except cv2.error:
@@ -741,72 +779,219 @@ def fijar_plantilla(frame_bgr, contorno):
 
 
 def cargar_plantilla():
-    global PLANTILLA
     img = cv2.imread(str(ARCHIVO_PLANTILLA), cv2.IMREAD_COLOR) if ARCHIVO_PLANTILLA.exists() else None
-    PLANTILLA = {"img": img.astype(np.float32), "escala": 1.0} if img is not None else None
+    if img is not None and min(img.shape[:2]) >= 6:
+        _nueva_plantilla(img)
 
 
-def buscar_plantilla(gris, centro=None, radio=None, minimo=PLANTILLA_MIN):
+def _mejor_coincidencia(zona, plantilla):
+    """(parecido, x, y) de la mejor posición de plantilla en zona (esquina superior izquierda)."""
+    res = cv2.matchTemplate(zona, plantilla, cv2.TM_CCOEFF_NORMED)
+    _, valor, _, (mx, my) = cv2.minMaxLoc(res)
+    return (valor if np.isfinite(valor) else -1.0), mx, my
+
+
+def _votar_partes(zona, pl):
     """
-    Candidato donde el video se parece más a la plantilla: cerca de centro (a menos de radio)
-    o, sin centro, en toda la imagen a media resolución. Prueba PLANTILLA_ESCALAS alrededor de
-    la escala actual. Para que sea rápido, se busca a la resolución en que la plantilla mide
-    ~PLANTILLA_LADO px de lado corto. Devuelve [candidato] o [] si el parecido es menor que minimo.
+    Compara cada parte de una grilla de 3 x 3 de la plantilla pl (ya a la escala de zona) y
+    devuelve (x, y, votos) del centro en que coinciden más partes, o None. Las partes sin
+    textura (de un solo tono) no votan: coinciden en cualquier lado.
+    """
+    h, w = pl.shape
+    if w < 12 or h < 12:
+        return None
+    votos = []
+    for i in range(3):
+        for j in range(3):
+            ys, ye, xs, xe = i * h // 3, (i + 1) * h // 3, j * w // 3, (j + 1) * w // 3
+            parte = pl[ys:ye, xs:xe]
+            if parte.std() < 4 or parte.shape[0] >= zona.shape[0] or parte.shape[1] >= zona.shape[1]:
+                continue
+            valor, mx, my = _mejor_coincidencia(zona, parte)
+            if valor >= PARTE_MIN:
+                # El centro de la plantilla queda a la misma distancia de la parte que en la plantilla
+                votos.append((mx - xs + w / 2, my - ys + h / 2))
+    if len(votos) < PARTES_MIN:
+        return None
+    # El centro con más votos cerca (las partes tapadas votan cada una por cualquier lado)
+    votos = np.array(votos)
+    cerca = np.hypot(votos[:, None, 0] - votos[None, :, 0], votos[:, None, 1] - votos[None, :, 1]) <= 0.12 * max(w, h)
+    mejor = int(np.argmax(cerca.sum(axis=1)))
+    deacuerdo = votos[cerca[mejor]]
+    if len(deacuerdo) < PARTES_MIN:
+        return None
+    cx, cy = deacuerdo.mean(axis=0)
+    return cx, cy, len(deacuerdo)
+
+
+def buscar_plantilla(gris, color, centro=None, radio=None, minimo=PLANTILLA_MIN, partes=False, color_min=None):
+    """
+    Candidato donde el video (gris) se parece más a la plantilla: cerca de centro (a menos de
+    radio) o, sin centro, en toda la imagen. Cerca del centro prueba PLANTILLA_ESCALAS y la
+    plantilla original; con partes=True, si no coincide entera, compara por partes (marca el
+    candidato "parcial"). Con color_min exige además ese parecido en color. Devuelve [candidato] o [].
     """
     if PLANTILLA is None:
         return []
-    pl = PLANTILLA["img"]
-    ph, pw = pl.shape[:2]
+    pl, plo = PLANTILLA["gris"], PLANTILLA["gris_original"]
+    ph, pw = pl.shape
+    esc0 = PLANTILLA["escala"]
     alto, ancho = gris.shape[:2]
-    f = min(max(PLANTILLA_LADO / (min(ph, pw) * PLANTILLA["escala"]), 0.2), 1.0)
     if centro is None:
-        x0, y0, zona = 0, 0, gris
+        x0, y0, x1, y1 = 0, 0, ancho, alto
     else:
-        m = radio + max(ph, pw) * PLANTILLA["escala"] * 0.6
+        m = radio + max(ph, pw) * esc0 * 0.6
         x0, y0 = max(int(centro[0] - m), 0), max(int(centro[1] - m), 0)
-        zona = gris[y0:min(int(centro[1] + m), alto), x0:min(int(centro[0] + m), ancho)]
-    if f != 1.0:
+        x1, y1 = min(int(centro[0] + m), ancho), min(int(centro[1] + m), alto)
+    if x1 - x0 < 8 or y1 - y0 < 8:
+        return []
+    # Resolución de búsqueda: la zona a lo más PLANTILLA_ZONA_PX y la plantilla no más grande de
+    # lo necesario, pero sin que quede de menos de PLANTILLA_LADO_MIN px
+    lado = min(ph, pw) * esc0
+    f = min(1.0, PLANTILLA_LADO / lado, np.sqrt(PLANTILLA_ZONA_PX / ((x1 - x0) * (y1 - y0))))
+    f = max(f, min(1.0, PLANTILLA_LADO_MIN / lado))
+    zona = gris[y0:y1, x0:x1].astype(np.float32)
+    if f < 0.99:
         zona = cv2.resize(zona, None, fx=f, fy=f, interpolation=cv2.INTER_AREA)
-    zona = zona.astype(np.float32)
 
     mejor = None
-    # En toda la imagen solo a la escala actual (es lo más caro); cerca del objeto, varias
     for k in (PLANTILLA_ESCALAS if centro is not None else (1.0,)):
-        esc = min(max(PLANTILLA["escala"] * k, 0.3), 3.0)
+        esc = min(max(esc0 * k, 0.3), 3.0)
         w, h = max(int(round(pw * esc * f)), 4), max(int(round(ph * esc * f)), 4)
         if w >= zona.shape[1] or h >= zona.shape[0]:
             continue
-        res = cv2.matchTemplate(zona, cv2.resize(pl, (w, h), interpolation=cv2.INTER_AREA), cv2.TM_CCOEFF_NORMED)
-        _, valor, _, (mx, my) = cv2.minMaxLoc(res)
-        if mejor is None or valor > mejor[0]:
-            mejor = (valor, esc, x0 + (mx + w / 2) / f, y0 + (my + h / 2) / f, w / f, h / f)
-    if mejor is None or mejor[0] < minimo:
+        for img in ((pl, plo) if k == 1.0 and centro is not None else (pl,)):
+            valor, mx, my = _mejor_coincidencia(zona, cv2.resize(img, (w, h), interpolation=cv2.INTER_AREA))
+            if mejor is None or valor > mejor[0]:
+                mejor = (valor, esc, mx + w / 2, my + h / 2, img)
+
+    parcial = False
+    if (mejor is None or mejor[0] < minimo) and partes:
+        w, h = max(int(round(pw * esc0 * f)), 4), max(int(round(ph * esc0 * f)), 4)
+        voto = _votar_partes(zona, cv2.resize(pl, (w, h), interpolation=cv2.INTER_AREA))
+        if voto is None:
+            return []
+        # Las partes son evidencia débil: solo valen cerca de donde se espera al objeto
+        cerca = 0.5 * max(pw, ph) * esc0 + ancho * PLANTILLA_RADIO[0]
+        if centro is None or np.hypot(x0 + voto[0] / f - centro[0], y0 + voto[1] / f - centro[1]) > cerca:
+            return []
+        mejor = (voto[2] / 9, esc0, voto[0], voto[1], pl)
+        parcial = True
+    if mejor is None or (not parcial and mejor[0] < minimo):
         return []
-    valor, esc, cx, cy, w, h = mejor
+    valor, esc, zx, zy, img = mejor
+    cx, cy = x0 + zx / f, y0 + zy / f
+    w, h = pw * esc, ph * esc
+
+    # Afinar la posición a resolución completa en un recorte chico (la búsqueda fue a menor resolución)
+    if f < 0.99 and not parcial:
+        holgura = int(np.ceil(1.5 / f)) + 2
+        rx0, ry0 = max(int(cx - w / 2) - holgura, 0), max(int(cy - h / 2) - holgura, 0)
+        rx1, ry1 = min(int(cx + w / 2) + holgura + 1, ancho), min(int(cy + h / 2) + holgura + 1, alto)
+        wi, hi = int(round(w)), int(round(h))
+        if rx1 - rx0 > wi and ry1 - ry0 > hi and wi >= 4 and hi >= 4:
+            v2, mx, my = _mejor_coincidencia(gris[ry0:ry1, rx0:rx1].astype(np.float32),
+                                             cv2.resize(img, (wi, hi), interpolation=cv2.INTER_AREA))
+            cx, cy, valor = rx0 + mx + wi / 2, ry0 + my + hi / 2, max(valor, v2)
+
+    if color_min is not None and not parcial:  # confirmar el color (otra cosa parecida, otra persona)
+        wi, hi = int(round(w)), int(round(h))
+        xa, ya = int(round(cx - w / 2)), int(round(cy - h / 2))
+        if xa < 0 or ya < 0 or xa + wi > ancho or ya + hi > alto or wi < 4 or hi < 4:
+            return []
+        if parecido_hist(hist_colores(color[ya:ya + hi, xa:xa + wi]), PLANTILLA["hist"]) < color_min:
+            return []
+
     return [{
-        "tipo": "figura", "forma": "cualquiera", "plantilla": True,
-        "x": cx, "y": cy, "area": float(w * h), "escala": esc,
+        "tipo": "figura", "forma": "cualquiera", "plantilla": True, "parcial": parcial,
+        "x": float(cx), "y": float(cy), "area": float(w * h), "escala": esc,
         "cobertura": float(valor), "similitud_color": float(valor),
         "poligono": np.array([[cx - w / 2, cy - h / 2], [cx + w / 2, cy - h / 2],
                               [cx + w / 2, cy + h / 2], [cx - w / 2, cy + h / 2]], np.float32),
     }]
 
 
-def actualizar_plantilla(gris, objetivo):
-    """Ajusta la escala y, si se parece mucho, acerca de a poco la plantilla a lo visto."""
-    if PLANTILLA is None or not objetivo.get("plantilla"):
-        return
-    PLANTILLA["escala"] = 0.7 * PLANTILLA["escala"] + 0.3 * objetivo["escala"]
-    if objetivo["cobertura"] < 0.8:
-        return
-    pl = PLANTILLA["img"]
-    w, h = pl.shape[1] * objetivo["escala"], pl.shape[0] * objetivo["escala"]
-    x0, y0 = int(round(objetivo["x"] - w / 2)), int(round(objetivo["y"] - h / 2))
-    x1, y1 = x0 + int(round(w)), y0 + int(round(h))
-    if x0 < 0 or y0 < 0 or x1 > gris.shape[1] or y1 > gris.shape[0]:
-        return
-    visto = cv2.resize(gris[y0:y1, x0:x1], (pl.shape[1], pl.shape[0]), interpolation=cv2.INTER_AREA)
-    PLANTILLA["img"] = (1 - PLANTILLA_ADAPTA) * pl + PLANTILLA_ADAPTA * visto.astype(np.float32)
+class RastreoPlantilla:
+    """
+    Dónde buscar la plantilla en cada cuadro y cómo actualizarla:
+      - visto hace poco: cerca de la posición predicha con su velocidad, comparando por partes
+        si no coincide entera;
+      - perdido (más de PLANTILLA_MEMORIA_S): en toda la imagen, uno de cada
+        PLANTILLA_GLOBAL_CADA cuadros; lo encontrado ahí se sigue confirmando cerca.
+    """
+
+    def __init__(self):
+        self.reiniciar()
+
+    def reiniciar(self, pos=None, t=0.0):
+        self.id = PLANTILLA["id"] if PLANTILLA else None
+        self.pos, self.t = (np.array(pos, float) if pos is not None else None), t
+        self.vel = np.zeros(2)      # px/s, en la imagen
+        self.tipico = None          # parecido típico mientras se lo ve entero
+        self.cuadro = 0
+        self.hallazgo = None        # (posición, t) de lo encontrado en toda la imagen, a confirmar
+        self.prediccion = None      # (centro, radio) donde se buscó, para dibujarlo
+
+    def buscar(self, frame, t, ancho, alto):
+        if PLANTILLA is None:
+            return []
+        if self.id != PLANTILLA["id"]:  # se seleccionó otro objeto
+            self.reiniciar()
+        self.cuadro += 1
+        self.prediccion = None
+        gris = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        if self.pos is not None and t - self.t <= PLANTILLA_MEMORIA_S:
+            dt = t - self.t
+            base, por_s, maximo = PLANTILLA_RADIO
+            centro = self.pos + self.vel * dt
+            centro = (min(max(centro[0], 0), ancho - 1), min(max(centro[1], 0), alto - 1))
+            radio = ancho * min(base + por_s * dt, maximo)
+            self.prediccion = (centro, radio)
+            if dt <= 0.1:
+                return buscar_plantilla(gris, frame, centro, radio, PLANTILLA_MIN, partes=True)
+            # Tras no verlo: más exigente y con sus colores (no tomar otra cosa parecida cerca)
+            return buscar_plantilla(gris, frame, centro, radio, PLANTILLA_REAPARECE, partes=True,
+                                    color_min=PLANTILLA_COLOR_MIN)
+        if self.hallazgo is not None and t - self.hallazgo[1] <= 0.15:
+            # Encontrado hace poco en toda la imagen: se lo sigue buscando ahí para confirmarlo
+            candidatos = buscar_plantilla(gris, frame, self.hallazgo[0], ancho * PLANTILLA_RADIO[0],
+                                          PLANTILLA_ADQUIRIR, color_min=PLANTILLA_COLOR_MIN)
+        elif self.cuadro % PLANTILLA_GLOBAL_CADA == 0:
+            candidatos = buscar_plantilla(gris, frame, minimo=PLANTILLA_ADQUIRIR, color_min=PLANTILLA_COLOR_MIN)
+        else:
+            candidatos = []
+        if candidatos:
+            self.hallazgo = ((candidatos[0]["x"], candidatos[0]["y"]), t)
+        return candidatos
+
+    def actualizar(self, frame, objetivo, t):
+        """Con el objetivo aceptado: velocidad, escala y (si se lo ve entero y claro) la plantilla."""
+        if PLANTILLA is None or not objetivo.get("plantilla"):
+            return
+        pos = np.array([objetivo["x"], objetivo["y"]])
+        if self.pos is not None and 0 < t - self.t <= 0.2:
+            self.vel = 0.6 * self.vel + 0.4 * (pos - self.pos) / (t - self.t)
+        elif self.pos is not None and t - self.t > 0.2:
+            self.vel *= 0.5  # tras una oclusión la velocidad estimada es menos confiable
+        else:
+            self.vel = np.zeros(2)
+        self.pos, self.t, self.hallazgo = pos, t, None
+        if objetivo.get("parcial"):
+            return  # tapado en parte: no se aprende lo que lo tapa
+        valor = objetivo["cobertura"]
+        PLANTILLA["escala"] = 0.7 * PLANTILLA["escala"] + 0.3 * objetivo["escala"]
+        self.tipico = valor if self.tipico is None else 0.9 * self.tipico + 0.1 * valor
+        if valor < max(0.8, 0.95 * self.tipico):
+            return  # menos parecido que de costumbre: puede estar tapado en parte
+        pl = PLANTILLA["gris"]
+        w, h = pl.shape[1] * objetivo["escala"], pl.shape[0] * objetivo["escala"]
+        x0, y0 = int(round(objetivo["x"] - w / 2)), int(round(objetivo["y"] - h / 2))
+        x1, y1 = x0 + int(round(w)), y0 + int(round(h))
+        if x0 < 0 or y0 < 0 or x1 > frame.shape[1] or y1 > frame.shape[0] or x1 - x0 < 4 or y1 - y0 < 4:
+            return
+        visto = cv2.cvtColor(frame[y0:y1, x0:x1], cv2.COLOR_BGR2GRAY)
+        visto = cv2.resize(visto, (pl.shape[1], pl.shape[0]), interpolation=cv2.INTER_AREA).astype(np.float32)
+        PLANTILLA["gris"] = (1 - PLANTILLA_ADAPTA) * pl + PLANTILLA_ADAPTA * visto
 
 
 def guardar_modelo():
@@ -1047,6 +1232,8 @@ class SeguidorObjetivo:
         self.luz = deque()     # (t, encendida) mientras se lo sigue: para medir el parpadeo
 
     def memoria(self):
+        if OBJETIVO == "figura" and FIGURA_FORMA == "cualquiera" and PLANTILLA is not None:
+            return max(MEMORIA_S, PLANTILLA_MEMORIA_S)  # se lo espera tapado (RastreoPlantilla)
         return max(MEMORIA_S, LUZ_MEMORIA_S) if LUZ_ROJA and OBJETIVO == "figura" else MEMORIA_S
 
     def filtrar_luces(self, candidatos, t):
@@ -1227,12 +1414,18 @@ def segmentar_en_caja(frame_bgr, x0, y0, x1, y1):
     m = max(2, min(h, w) // 20)  # ancho del borde que se toma como fondo
     borde = np.concatenate([lab[:m].reshape(-1, 3), lab[-m:].reshape(-1, 3),
                             lab[:, :m].reshape(-1, 3), lab[:, -m:].reshape(-1, 3)])
-    dif = lab - np.median(borde, axis=0)
-    dif[..., 0] *= 0.5
-    contraste = np.sqrt((dif ** 2).sum(axis=2))
-    c8 = np.clip(contraste * 2, 0, 255).astype(np.uint8)
-    otsu, _ = cv2.threshold(c8, 0, 255, cv2.THRESH_BINARY | cv2.THRESH_OTSU)
-    umbral = max(otsu / 2, SELECCION_CONTRASTE_MIN)
+    ref = np.median(borde, axis=0)
+    def contraste_de(v):
+        d = v - ref
+        d[..., 0] *= 0.5
+        return np.sqrt((d ** 2).sum(axis=-1))
+    contraste = contraste_de(lab)
+    # Umbral sobre lo que varía el propio fondo (ruido, luz desigual): así entra todo lo que se
+    # distingue de él, también las partes de poco contraste (la piel junto al pelo). Se mide con
+    # la mediana y su desviación, que no cambian si el objeto toca parte del borde.
+    cb = contraste_de(borde)
+    mediana = float(np.median(cb))
+    umbral = max(SELECCION_CONTRASTE_MIN, mediana + 6 * float(np.median(np.abs(cb - mediana))))
     objeto = (contraste > umbral).astype(np.uint8) * 255
     objeto = cv2.morphologyEx(objeto, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
     objeto = cv2.morphologyEx(objeto, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
@@ -1404,11 +1597,16 @@ def dibujar(frame, objetivo, error, fps, mascara=None, descartes=(), puertas=())
     for tipo, (px, py), radio in puertas:
         if tipo == "silueta":
             color_caja = (0, 140, 255)
+        elif tipo == "prediccion":  # objeto tapado: se lo busca donde debería ir
+            color_caja = (255, 200, 0)
         else:
             color_caja = (120, 220, 120) if objetivo else (0, 220, 255)
         r = int(round(radio))
         p0 = (int(round(px)) - r, int(round(py)) - r)
         cv2.rectangle(frame, p0, (p0[0] + 2 * r, p0[1] + 2 * r), color_caja, g, cv2.LINE_AA)
+        if tipo == "prediccion":
+            cv2.putText(frame, "prediccion", (max(p0[0], 0) + 3 * g, max(p0[1], 0) + 12 * g), FUENTE,
+                        0.4 * g, color_caja, g, cv2.LINE_AA)
         if tipo == "color":
             cv2.putText(frame, "puerta", (max(p0[0], 0) + 3 * g, max(p0[1], 0) + 12 * g), FUENTE,
                         0.4 * g, color_caja, g, cv2.LINE_AA)
@@ -1435,6 +1633,8 @@ def dibujar(frame, objetivo, error, fps, mascara=None, descartes=(), puertas=())
 
         # El texto va a la derecha del objetivo, o a la izquierda si no cabe
         texto = f"({error[0]:+.0f}, {error[1]:+.0f}) px" + ("  silueta" if objetivo.get("por_silueta") else "")
+        if objetivo.get("parcial"):
+            texto += "  parcial"
         if objetivo.get("parpadeo_hz") is not None:
             texto += f"  luz {objetivo['parpadeo_hz']:.1f} Hz"
         tw = cv2.getTextSize(texto, FUENTE, 0.5 * g, g)[0][0] + 6 * g
@@ -1531,6 +1731,7 @@ def bucle_camara():
     t0 = time.time()
     t_parametros = 0.0  # último envío de los parámetros del control
     seguidor = SeguidorObjetivo()
+    rastreo = RastreoPlantilla()
     tipo_seguido = OBJETIVO
     ev_aplicado = 0.0
     exposicion_fija = False
@@ -1555,23 +1756,20 @@ def bucle_camara():
         if OBJETIVO != tipo_seguido:  # se eligió otro objetivo: se olvida al anterior
             tipo_seguido = OBJETIVO
             seguidor.reiniciar()
+            rastreo.reiniciar()
         with lock:  # objeto tocado en el video: el seguimiento parte desde ahí
             elegido, seleccion = seleccion, None
         if elegido is not None:
             seguidor.fijar(*elegido, t)
+            rastreo.reiniciar(elegido, t)
 
         gris = None
         if OBJETIVO == "figura" and FIGURA_FORMA == "cualquiera" and PLANTILLA is not None:
             # Forma libre con plantilla: se lo busca por su imagen, cerca de donde se lo sigue
             # (las manchas sobre el fondo no se usan: no hace falta calcularlas)
-            gris = frame  # (en color)
+            gris = frame
             mascara, descartes = np.zeros(frame.shape[:2], np.uint8), []
-            minimo = PLANTILLA_MIN if t - seguidor.t <= 0.1 else PLANTILLA_ADQUIRIR
-            if seguidor.pos is not None and t - seguidor.t <= seguidor.memoria():
-                radio = ancho * (PUERTA_BASE + PUERTA_POR_S * (t - seguidor.t))
-                candidatos = buscar_plantilla(gris, seguidor.pos, radio, minimo)
-            else:
-                candidatos = buscar_plantilla(gris, minimo=minimo)
+            candidatos = rastreo.buscar(frame, t, ancho, alto)
         else:
             candidatos, mascara, descartes = detectar(frame)
         # La silueta sirve para el avión y la figura (el láser es más claro que su entorno, no más oscuro)
@@ -1582,7 +1780,9 @@ def bucle_camara():
         if objetivo and OBJETIVO == "figura" and FIGURA_FORMA == "cualquiera":
             actualizar_modelo(objetivo)
             if gris is not None:
-                actualizar_plantilla(gris, objetivo)
+                rastreo.actualizar(frame, objetivo, t)
+        if gris is not None and not objetivo and rastreo.prediccion is not None:
+            seguidor.puertas.append(("prediccion", *rastreo.prediccion))  # dónde se lo espera tapado
         if not objetivo and seguidor.pos is not None and OBJETIVO == "figura" and LUZ_ROJA:
             seguidor.registrar_luz(t, False)  # se lo espera sin verlo: la luz está apagada
         if objetivo and OBJETIVO == "figura" and LUZ_ROJA:
@@ -1953,7 +2153,9 @@ fieldset:disabled button,fieldset:disabled input{cursor:not-allowed}
           selecciona): dentro del recuadro se separa el objeto del fondo por contraste, se guardan su forma
           aproximada, su tamaño y su posición, se toma su color y el seguimiento parte desde ahí. Si no se parece a ninguna figura (un rostro, una
           botella) queda en «Cualquiera»: se guarda su imagen y se lo busca en el video comparándola, cerca
-          de su última posición (sirve aunque esté pegado a otra cosa, como una cara al cuerpo). Entre varias figuras pesan más la forma
+          de su última posición (sirve aunque esté pegado a otra cosa, como una cara al cuerpo). Si algo lo
+          tapa se lo sigue buscando 1,5 s donde debería ir (caja celeste «prediccion») y basta con que se vea
+          una parte («parcial»). Entre varias figuras pesan más la forma
           y la cercanía a la última posición que el color. Una mancha del color es el objetivo si cubre al menos la cobertura mínima de la figura más chica
           de esa forma que la encierra.</p>
         <div class="campos">
